@@ -1,8 +1,8 @@
 # 云同步 HTTP API v1
 
-状态：服务端 `0.1.0` 已上线指定账号联调环境，真实账号与完整客户端验收待完成；当前地址见 [连接信息](connection.md)。合同版本 `1.0-draft.1`；字段定义以 [openapi.yaml](openapi.yaml) 为机器来源，加密字节格式以 [加密协议](encryption-protocol.md) 为准。
+合同版本 `1.0-draft.1`。字段见 [OpenAPI](openapi.yaml)，加密字节见[加密协议](encryption-protocol.md)。[加密 Usage](service-usage.md)沿用 V1 身份并使用独立的功能探测、快照与回执。
 
-示例基地址为保留域名 `https://sync.openless.example`，**不是已部署地址**。正式域名与 GitHub OAuth client ID 必须在接入前配置、核验；不沿用旧服务 `https://apic.openless.top:9443/me/sync` 的明文合同。
+`https://sync.openless.example` 是保留示例域名。接入前按[服务连接](client-integration.md#服务连接)核验目标 HTTPS origin 和 GitHub OAuth Client ID。旧 `/me/sync` 的手动快照沿用原合同。
 
 ## 1. 通用约束
 
@@ -13,15 +13,15 @@
 - revision 是规范十进制字符串，范围为 `0..18446744073709551615`；客户端用整数/BigInt 处理。不是时间戳，不依赖设备时钟。
 - `ETag` 是强实体标签，客户端按原样保存并发送，不能去掉引号、自行拼接或解释内部结构。
 - JSON 体最大 24 MiB，decoded ciphertext 最大 16,777,232 字节。普通控制接口体最大 8 KiB；限额在读取完整请求前和解析后分别检查。
-- 默认单次连接超时 10 秒、请求总时限 60 秒；网络请求取消不等于服务器没有提交。
+- 服务端请求处理时限为 60 秒。请求取消后，已经开始的事务仍可能提交。
 - 认证交换每 IP 每分钟 20 次；私有读取每账号每分钟 120 次；写/删每账号每分钟 30 次。超额返回 `429` 和 `Retry-After`。可进一步收紧滥用限制，不能放宽协议体积上限。
 - 原生客户端使用 Bearer，不使用浏览器 Cookie 作为认证。浏览器 Origin 仅接受明确白名单；CORS 不能替代账号认证。
 
 ## 2. 身份流程
 
-### GitHub 登录与云同步令牌是两层
+### GitHub 令牌交换
 
-客户端复用现有 OpenLess OAuth App 和已保存的 GitHub 登录态；已登录时直接进行同步会话交换，不再次发起 GitHub 授权。未登录时才通过统一 GitHub device flow 登录，仅申请用户身份所需的最小 scope。device code、GitHub access/refresh token 全程留在原生认证层；React 只获得用户码、验证地址、期限和登录状态。遵守 GitHub 返回的 interval、slow_down 和授权过期行为。这是短期登录协议，不是周期同步。[GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
+客户端用现有 OpenLess OAuth App 的用户令牌交换同步会话，按[客户端接入](client-integration.md#2-本地-ipc-合同)复用已有授权。未登录或授权失效时，应用用 [GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)申请核验身份所需的最小 scope。
 
 `POST /v1/auth/github` 的 Bearer 是 GitHub OAuth access token。服务器必须使用配置的 OAuth 应用身份向 GitHub 核验令牌所属应用和有效性，并采用核验结果中的 numeric user ID；不能接受用户名自报、开发身份头或任意其他 OAuth 应用的令牌。GitHub 核验端点为 `POST https://api.github.com/applications/{client_id}/token`，服务端 client secret 不能进入客户端或开源仓库。上游 API 版本固定为当前已核验的 `2026-03-10`，变更须通过合同验证。[GitHub Check a token](https://docs.github.com/en/rest/apps/oauth-applications#check-a-token)
 
@@ -60,7 +60,7 @@
 
 `Capabilities` 包含协议版本、固定 cryptoProfile、GitHub client ID、协议体积上限、幂等记录保留秒数和灾备最长保留天数。客户端不能因为远端宣称支持弱配置而降级自身最低安全要求。没有此接口或返回不支持的版本时，显示服务不可用/需要升级，不当成空库。
 
-`GET /v1/me/vault` **无论是否已有备份都返回 200**，三个状态：
+`GET /v1/me/vault` 返回 `200` 和以下三种状态之一。如果 `If-None-Match` 与当前 ETag 匹配，则返回 `304` 和 ETag。
 
 | state | revision | 其他字段 |
 | --- | --- | --- |
@@ -84,7 +84,7 @@
 4. 新操作核对 ETag、baseRevision、vault/key/salt 和 kind，原子提交密文、递增版本及回执。操作的“已提交”和快照变化不能分开出现。
 5. 响应不回传整个密文，只回传该操作的确认结果。
 
-The encrypted snapshot body is opaque to this service. Portable preference fields added by client commit `f71ffd54` stay inside the authenticated ciphertext, so they require no server DTO, database column, OpenAPI field, protocol metadata, or size-limit change. The server must persist and return the complete envelope without decrypting, filtering, or reconstructing its plaintext.
+服务端按加密封装验证请求并保留完整密文，解密后的字段由客户端处理。普通 V1 上传保存原请求体。配对改密按各自资源保存两个内部封装，幂等指纹仍绑定原始请求体。
 
 | kind | 允许的当前状态 | 约束 |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ The encrypted snapshot body is opaque to this service. Portable preference field
 | `snapshot` | active | vaultId/keyId/盐不变；新 nonce，完整快照 |
 | `password_change` | active | vaultId 不变，keyId 与盐必须更换，完整快照同次提交 |
 
-密码是否正确只能由客户端通过解密验证。服务器只核对结构和密码代次，不能返回“密码验证通过”。新普通快照不能修改 key ID 或盐；遇到密码代次改变返回 `409 key_epoch_changed`，客户端保留本地变更并重新解锁。
+客户端通过解密验证密码。服务器校验结构和密码代次。新普通快照沿用 key ID 和盐。遇到密码代次改变返回 `409 key_epoch_changed`，客户端保留本地变更并重新解锁。已有 Usage 快照时，V1 单独改密也返回 `409 key_epoch_changed`，新版应用须执行 [配对改密](service-usage.md#key-epochs-rotation-and-deletion)。
 
 如果第一次创建发生竞争，只有一份 create 成功；另一方读取胜出的云端库，要求解锁和合并，不能自动换成强制覆盖。
 
@@ -121,11 +121,11 @@ The encrypted snapshot body is opaque to this service. Portable preference field
 
 ## 7. 删除语义
 
-`DELETE /v1/me/vault` 请求包含 protocolVersion、baseRevision、operationId、expectedVaultId。只允许删除刚读取的 active 库；删除成功使版本加一、移除可读取密文并生成 deleted 元信息与回执。密文和回执状态必须一致。
+`DELETE /v1/me/vault` 请求包含 protocolVersion、baseRevision、operationId、expectedVaultId。删除仅适用于刚读取的 active 库。操作原子递增 V1 版本、移除 V1 和关联 Usage 密文，并生成 deleted 元信息与回执。
 
 对 already deleted / empty 的新删除操作分别返回 `409 vault_deleted` / `vault_empty`；相同 operation ID 的重试仍重放原成功回执。其他设备见到 deleted 后暂停自动回写，不能自动重建。注销、关闭同步和删除云端是不同操作。
 
-在线密文立即不可读；灾备清除上限为 30 天，见需求。保留版本墓碑不等于保留用户配置。旧协议备份是不同资源，不受本接口的删除隐式影响；迁移页面要明确说明旧备份是否另行删除。
+灾备清除按[部署政策](deployment.md#备份到期与恢复)执行，本服务的能力接口报告 `maxBackupRetentionDays: 7`。版本墓碑只保留防止旧设备回写的元信息。旧协议备份需通过原服务另行删除，迁移页面应说明处理结果。
 
 ## 8. 错误合同
 
@@ -149,4 +149,4 @@ The encrypted snapshot body is opaque to this service. Portable preference field
 
 ## 9. 接口联调必须证明
 
-认证应用归属及账号隔离、同名不同 GitHub ID、创建竞争、正常往返、相同 operation ID 重放、不同 body 复用操作 ID、密码变更竞争、下载版本绑定、删除墓碑、超额体积、未知加密配置、取消/超时后的结果核对，以及 HTTP 错误不引起本地数据覆盖。测试用假服务与临时数据，不使用真实用户密钥。
+使用临时数据按[联调步骤](server-acceptance.md)验证上述 HTTP 语义，并检查应用在收到错误或结果未知时保留本地数据。

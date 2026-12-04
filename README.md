@@ -1,12 +1,8 @@
 # OpenLess Cloud Sync
 
-独立的加密云同步后端。客户端先用用户密码加密配置、服务 API 密钥与历史，服务器只保存密文和必要元数据。复用现有 OpenLess GitHub OAuth App 核验身份，以 numeric ID 绑定账号；服务器不接收同步密码、不派生解密密钥。
+OpenLess 的加密云同步后端。客户端先用用户密码加密配置、服务 API 密钥与历史，服务器保存密文和必要元数据。身份通过现有 OpenLess GitHub OAuth App 核验，数据归属于 GitHub numeric ID。
 
-**当前：服务端 `0.1.0` 已上线到 [apic.openless.top:9443](https://apic.openless.top:9443)，供指定账号联调。** 本地及 Linux/macOS/Windows 检查通过；真实账号与客户端完整加密同步验收待完成。协议版本 `1.0-draft.1`，不兼容旧 `/me/sync` 明文合同。
-
-从 [文档入口](docs/index.md) 开始；[架构](docs/architecture.md)、[部署](docs/deployment.md)、[验收](docs/server-acceptance.md) 描述实现与操作。
-
-客户端服务地址、共享 OAuth Client ID 和接入顺序见 [连接信息](docs/connection.md)。
+从[文档入口](docs/index.md)查阅 `1.0-draft.1` 合同。指定账号联调的 origin、公开 OAuth Client ID 和接入顺序见[客户端接入](docs/client-integration.md#服务连接)。部署验证以目标服务的 `/revision` 和[验收步骤](docs/server-acceptance.md)为准。
 
 ## 获取与构建
 
@@ -22,15 +18,13 @@ cargo build --release --locked
 
 ## 已实现
 
-- 8 个合同接口：能力、GitHub 换令牌、注销、库元信息、下载、上传、删除、回执查询。
-- 900 秒随机会话、账号隔离、严格 JSON、固定加密参数、密文长度及哈希校验。
-- 原子 CAS、至少 7 天幂等回执、密码代次与 nonce 防重用、删除墓碑和单份在线快照。
-- HTTPS 代理、Origin 白名单、持久化限流、脱敏日志、版本化部署与 7 天备份清理。
-- 双实现加密向量、官方 Argon2id 向量、OpenAPI 校验、故障/并发/重启测试。
+- [V1 加密库](docs/http-api.md)提供账号隔离、短期会话、版本化读写、幂等回执和删除墓碑。
+- [加密 Usage](docs/service-usage.md)使用独立快照和版本，并与 V1 库原子改密。服务端默认 `rescue` 模式暂停新的普通 Usage 写入。
+- [部署与运维](docs/deployment.md)说明 HTTPS 入口、不可变发布版本和 7 天灾备清除上限。
 
 ## 开发与验证
 
-需要 Rust ≥ 1.88、C 编译器和 CMake。Python 验证环境建议 3.14；生产备份脚本只需系统 Python 3.9+。
+需要 Rust ≥ 1.89、C 编译器和 CMake。[CI](.github/workflows/check.yml)在 Linux、macOS 和 Windows 上运行 Rust 与 Python 合同检查，另用 Rust `1.89.0` 检查库和二进制。Python 验证使用 [锁文件](scripts/requirements-test.lock)，CI 分别验证 Python 3.9 和 3.14。
 
 ```bash
 cargo fmt --check
@@ -42,16 +36,15 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python scripts/interop_vectors.py
 .venv/bin/python scripts/check_contract.py
+# Linux 和 macOS 上验证备份
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
+# Linux CI 验证发布二进制及安装了 nginx 的 TLS 代理
 .venv/bin/python scripts/smoke_local.py
-# 已安装 nginx 时验证真实 TLS 代理
 .venv/bin/python scripts/check_nginx.py
 cargo audit --deny warnings
 ```
 
-生产没有开发身份后门，运行必须提供与现有 OpenLess 登录一致的 GitHub OAuth 配置。合成身份仅存在于测试中；真实进程测试只向临时数据库注入一次测试会话。默认 restricted 模式，先用指定账号逐项测试。
-
-The test dependency lock is validated on Python 3.9 and 3.14 in CI. Keep the lock file intact when reproducing the staging checks; use `python -m pip check` after installation before running the contract scripts.
+Windows 使用 `.venv\Scripts\python.exe`。依赖审计需要安装 `cargo-audit`，版本见 CI。生产备份脚本使用 Python 3.9+ 标准库。测试覆盖范围及真实客户端联调条件见[验收](docs/server-acceptance.md)。
 
 ## 开源与许可
 
