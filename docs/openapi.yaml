@@ -2,10 +2,10 @@ openapi: 3.1.0
 info:
   title: OpenLess Encrypted Cloud Sync API
   version: 1.0-draft.1
-  description: 服务端 0.1.0 已上线供指定账号联调，完整客户端验收待完成。仅存储端到端加密快照。行为约束见 http-api.md，AAD 与密码学见 encryption-protocol.md。
+  description: 保存端到端加密的 V1 快照和独立 Usage 快照。V1 见 http-api.md 和 encryption-protocol.md，Usage 见 service-usage.md。
 servers:
 - url: https://apic.openless.top:9443
-  description: 已部署的指定账号联调环境
+  description: 指定账号联调入口。联调前核对运行提交和目标环境
 - url: https://sync.openless.example
   description: 保留示例域名，不是生产地址
 security:
@@ -1310,6 +1310,7 @@ components:
           type: integer
           minimum: 0
           maximum: 30
+          description: 本服务报告 7 天。此范围保留 V1 客户端的兼容读值。实际部署保留政策见 deployment.md。
     AuthSession:
       type: object
       additionalProperties: false
