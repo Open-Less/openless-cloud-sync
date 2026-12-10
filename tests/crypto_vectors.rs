@@ -308,4 +308,22 @@ fn service_usage_aad_and_ciphertext_match_independent_vector() {
             )
             .is_err()
     );
+    let mut reordered: Vec<Value> = serde_json::from_slice(&aad).unwrap();
+    reordered.swap(3, 4);
+    let reordered = serde_json::to_vec(&reordered).unwrap();
+    for (msg, aad) in [
+        (&ciphertext[..ciphertext.len() - 1], aad.as_slice()),
+        (ciphertext.as_slice(), reordered.as_slice()),
+    ] {
+        assert!(cipher.decrypt(nonce, Payload { msg, aad }).is_err());
+    }
+    let mut forged = plaintext;
+    forged[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(framed_json(&forged).is_err());
+    let mut malformed = snapshot;
+    malformed.ciphertext.push('=');
+    assert_eq!(
+        malformed.validate("12345").unwrap_err().code,
+        "invalid_crypto_header"
+    );
 }

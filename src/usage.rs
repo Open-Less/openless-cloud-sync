@@ -1,8 +1,7 @@
 use crate::{
     error::{ApiError, Result},
-    protocol::{self, Metadata, Receipt, Snapshot},
+    protocol::{self, Metadata, Receipt, Snapshot, WireCiphertext},
 };
-use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const FEATURE: &str = "/v1/features/service-usage";
@@ -59,23 +58,12 @@ impl UsageMetadata {
 }
 
 pub(crate) fn etag(value: Option<&str>) -> Result<&str> {
-    let value = protocol::etag(value)?;
-    let digest = value[1..value.len() - 1]
-        .strip_prefix(ETAG_PREFIX)
-        .ok_or_else(ApiError::invalid)?;
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(ApiError::invalid());
-    }
-    Ok(value)
+    protocol::namespaced_etag(value, ETAG_PREFIX)
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UsageSnapshot {
+pub struct UsageSnapshot<C = String> {
     pub protocol_version: u32,
     pub payload_schema_version: u32,
     pub owner_github_id: String,
@@ -88,52 +76,29 @@ pub struct UsageSnapshot {
     pub codec: String,
     pub nonce: String,
     pub ciphertext_sha256: String,
-    pub ciphertext: String,
+    pub ciphertext: C,
 }
 
-impl UsageSnapshot {
+impl<C: AsRef<str>> UsageSnapshot<C> {
     pub fn validate(&self, owner: &str) -> Result<usize> {
-        if self.protocol_version != 1 || self.payload_schema_version != 1 {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "unsupported_protocol",
-            ));
-        }
-        if protocol::revision(&self.owner_github_id)? == 0 {
-            return Err(ApiError::invalid());
-        }
-        if self.owner_github_id != owner {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "owner_mismatch"));
-        }
-        for id in [&self.vault_id, &self.key_id, &self.operation_id] {
-            protocol::uuid(id)?;
-        }
-        let base = protocol::revision(&self.base_revision)?;
-        let next = base
-            .checked_add(1)
-            .ok_or_else(|| ApiError::conflict("revision_exhausted", &self.base_revision))?;
-        if protocol::revision(&self.revision)? != next {
-            return Err(ApiError::invalid());
-        }
-        let crypto_error = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_crypto_header");
+        protocol::validate_header(
+            (self.protocol_version, self.payload_schema_version),
+            1,
+            owner,
+            &self.owner_github_id,
+            [&self.vault_id, &self.key_id, &self.operation_id],
+            &self.base_revision,
+            &self.revision,
+        )?;
         if self.aead != "xchacha20poly1305-ietf" || self.codec != "json-pad64k-v1" {
-            return Err(crypto_error());
+            return Err(protocol::crypto_error());
         }
-        protocol::decode(&self.nonce, Some(24))?;
-        if self.ciphertext.len() > (MAX_CIPHERTEXT * 4).div_ceil(3) {
-            return Err(ApiError::too_large());
-        }
-        let ciphertext = protocol::decode(&self.ciphertext, None)?;
-        if ciphertext.len() > MAX_CIPHERTEXT {
-            return Err(ApiError::too_large());
-        }
-        if ciphertext.len() < 65_552
-            || (ciphertext.len() - 16) % 65_536 != 0
-            || protocol::hash(&ciphertext) != self.ciphertext_sha256
-        {
-            return Err(crypto_error());
-        }
-        Ok(ciphertext.len())
+        protocol::fixed_base64::<24>(&self.nonce)?;
+        protocol::validate_ciphertext(
+            self.ciphertext.as_ref(),
+            &self.ciphertext_sha256,
+            MAX_CIPHERTEXT,
+        )
     }
 
     /// The server never decrypts. This is used by client interop fixtures.
@@ -158,10 +123,12 @@ impl UsageSnapshot {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Rotation {
-    pub vault_snapshot: Snapshot,
+pub(crate) struct Rotation<'a> {
+    #[serde(borrow)]
+    pub vault_snapshot: Snapshot<WireCiphertext<'a>>,
     pub usage_if_match: String,
-    pub usage_snapshot: UsageSnapshot,
+    #[serde(borrow)]
+    pub usage_snapshot: UsageSnapshot<WireCiphertext<'a>>,
 }
 
 #[derive(Serialize)]

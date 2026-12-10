@@ -9,7 +9,7 @@ use crate::{
     protocol::{self, Metadata, Receipt, UploadKind},
     usage::{self, Rotation, RotationReceipt, UsageMetadata, UsageSnapshot, UsageState},
 };
-use axum::http::StatusCode;
+use axum::{body::Bytes, http::StatusCode};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 impl Store {
@@ -45,7 +45,7 @@ impl Store {
 
     pub(crate) async fn usage_mutate(
         &self,
-        request: Mutation,
+        request: Mutation<Bytes>,
         mode: UsageMode,
     ) -> Result<(Receipt, bool)> {
         self.run(move |db| {
@@ -62,7 +62,7 @@ impl Store {
                 return Err(ApiError::unavailable());
             }
             let tag = usage::etag(request.if_match.as_deref())?;
-            let upload: UsageSnapshot =
+            let upload: UsageSnapshot<protocol::WireCiphertext<'_>> =
                 serde_json::from_slice(&request.body).map_err(|_| ApiError::invalid())?;
             let size = upload.validate(&request.owner)?;
             if upload.operation_id != request.operation_id {
@@ -103,7 +103,10 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn rotate_usage(&self, request: Mutation) -> Result<(RotationReceipt, bool)> {
+    pub(crate) async fn rotate_usage(
+        &self,
+        request: Mutation<Bytes>,
+    ) -> Result<(RotationReceipt, bool)> {
         self.run(move |db| {
             if request.body.len() > protocol::MAX_BODY {
                 return Err(ApiError::too_large());
@@ -123,7 +126,7 @@ impl Store {
                 ));
             }
             let tag = protocol::etag(request.if_match.as_deref())?;
-            let rotation: Rotation =
+            let rotation: Rotation<'_> =
                 serde_json::from_slice(&request.body).map_err(|_| ApiError::invalid())?;
             let usage_tag = usage::etag(Some(&rotation.usage_if_match))?;
             let upload = rotation.vault_snapshot;
@@ -146,7 +149,12 @@ impl Store {
             if old_usage.state == UsageState::Empty {
                 return Err(ApiError::conflict("usage_empty", &old_usage.revision));
             }
-            write_vault(&tx, &meta, Some(to_db(&upload)?.as_bytes()))?;
+            write_vault(
+                &tx,
+                &meta,
+                Some(to_db(&upload)?.as_bytes()),
+                Some(&upload.kdf.salt),
+            )?;
             let usage_receipt = write_usage(
                 &tx,
                 &usage_upload,
@@ -227,7 +235,7 @@ fn check_usage_cas(meta: &UsageMetadata, tag: &str, base: &str) -> Result<()> {
 
 fn write_usage(
     db: &Connection,
-    upload: &UsageSnapshot,
+    upload: &UsageSnapshot<protocol::WireCiphertext<'_>>,
     size: usize,
     body: &[u8],
     timestamp: &str,

@@ -150,3 +150,18 @@
 ## 9. 接口联调必须证明
 
 使用临时数据按[联调步骤](server-acceptance.md)验证上述 HTTP 语义，并检查应用在收到错误或结果未知时保留本地数据。
+
+## 10. V2 独立加密库
+
+V2 的固定[密码学合同](encryption-protocol-v2.md)复用 V1 的短期 Sync Bearer 与 numeric GitHub ID，元数据、密文、CAS、操作 ID 和回执与 `/v1` 独立（V1 与 Usage V1 仍共享原来的操作 ID 空间）。同一 origin 的 V2 与 V1 是两个库；删除必须指向用户选择的版本。V2 校验或探测失败不触发 V1 请求。
+
+| 方法和路径 | 语义 |
+| --- | --- |
+| `GET /v2/capabilities` | 无认证；固定 `protocolVersion:2`、`cryptoProfile`、`maxHttpBodyBytes:25165824`、`maxCiphertextBytes:16777232`、`maxUsageCiphertextBytes:1048592` |
+| `GET /v2/me/vault` | 支持 `If-None-Match`；元信息 `protocolVersion:2`，`ciphertextBytes` 与 `ciphertextSha256` 描述设置密文。 |
+| `GET /v2/me/vault/snapshot` | 携带 `If-Match`；返回原样存储的 V2 封装（设置与可选 Usage）。 |
+| `PUT /v2/me/vault/snapshot` | `If-Match`、`Idempotency-Key`、V2 封装。操作 `create`、`snapshot` 或 `key_rotation`，成功回执使用同一 kind。 |
+| `GET /v2/me/operations/{operationId}` | 查询 V2 回执，返回 `200` 或 `404 operation_not_found`。 |
+| `DELETE /v2/me/vault` | `If-Match`、`Idempotency-Key`、`protocolVersion:2` 的删除请求；原子删除两个 V2 密文并保留墓碑，不改动 V1。 |
+
+V2 强 ETag 形如 `"pq-v2-<64 小写十六进制字符>"`；按原样传递，V2 拒绝其他命名空间 ETag。写入一次推进整个库的 revision。已有 Usage 后，必须在同一次 CAS 写入两份密文，否则返回 `409 usage_required`。空库、墓碑、重放先于 CAS、限流、HTTP 控制体上限及七天回执保留沿用 V1。回执中的设置哈希不能证明 Usage 的真实性或新鲜度，客户端须验证下载的完整封装。V2 没有独立 Usage 路由或 Usage `rescue` 模式，V1 Usage 的 `rescue` 保持原有含义。

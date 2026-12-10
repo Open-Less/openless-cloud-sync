@@ -20,6 +20,7 @@ cargo build --release --locked
 
 - [V1 加密库](docs/http-api.md)提供账号隔离、短期会话、版本化读写、幂等回执和删除墓碑。
 - [加密 Usage](docs/service-usage.md)使用独立快照和版本，并与 V1 库原子改密。服务端默认 `rescue` 模式暂停新的普通 Usage 写入。
+- [后量子 V2](docs/encryption-protocol-v2.md)提供独立的 ML-KEM-1024 密文库和 Usage；[混合 TLS](docs/deployment.md#混合后量子-tls)可按客户端兼容要求显式启用。
 - [部署与运维](docs/deployment.md)说明 HTTPS 入口、不可变发布版本和 7 天灾备清除上限。
 
 ## 开发与验证
@@ -45,6 +46,8 @@ cargo audit --deny warnings
 ```
 
 Windows 使用 `.venv\Scripts\python.exe`。依赖审计需要安装 `cargo-audit`，版本见 CI。生产备份脚本使用 Python 3.9+ 标准库。测试覆盖范围及真实客户端联调条件见[验收](docs/server-acceptance.md)。
+
+使用相同 Rust 工具链和 `cargo build --release --locked` 分别构建两个版本，然后运行 `python3 scripts/benchmark_sync.py BASELINE_BINARY target/release/openless-cloud-sync`。脚本在 macOS/Linux 上交替运行两组真实 HTTP/SQLite 流量，输出每轮吞吐、延迟和服务进程峰值 RSS。
 
 ## 开源与许可
 

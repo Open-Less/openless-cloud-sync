@@ -39,6 +39,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nginx
           python scripts/check_nginx.py
+      - if: runner.os == 'macOS'
+        run: |
+          brew list nginx >/dev/null 2>&1 || brew install nginx
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          cargo build --locked
+          openssl="$(brew --prefix openssl@3)/bin/openssl"
+          python scripts/check_nginx.py --binary target/debug/openless-cloud-sync --openssl "$openssl" --tls-mode hybrid
+          python scripts/check_nginx.py --binary target/debug/openless-cloud-sync --openssl "$openssl" --tls-mode hybrid-required
       - if: runner.os == 'Linux'
         run: |
           cargo install cargo-audit --locked --version 0.22.2

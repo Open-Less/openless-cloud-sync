@@ -2,6 +2,8 @@
 
 本文定义 `1.0-draft.1` 的 V1 字节级互操作要求。HTTP 字段见 [API](http-api.md) 和 [OpenAPI](openapi.yaml)。Usage 采用[独立 framing 和 AAD 域](service-usage.md#cryptography-and-bounds)。
 
+[V2](encryption-protocol-v2.md) 使用独立的库、密钥和路由；本文的 V1 字节及参数不变。
+
 ## 1. 固定密码学配置
 
 | 项 | v1 唯一接受值 |
