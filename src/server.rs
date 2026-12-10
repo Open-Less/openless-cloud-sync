@@ -9,11 +9,12 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes},
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use http_body_util::BodyExt;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -483,11 +484,13 @@ async fn read_body(request: Request, limit: usize, json: bool) -> Result<Bytes> 
 }
 
 async fn read_wire(request: Request, limit: usize, media_type: Option<&str>) -> Result<Bytes> {
+    let mut size_hint = 0;
     if let Some(length) = one_header(request.headers(), "content-length")? {
         let length = length.parse::<u64>().map_err(|_| ApiError::invalid())?;
         if length > limit as u64 {
             return Err(ApiError::too_large());
         }
+        size_hint = length as usize;
     }
     if one_header(request.headers(), "content-encoding")?.is_some_and(|e| e != "identity") {
         return Err(ApiError::new(
@@ -509,9 +512,42 @@ async fn read_wire(request: Request, limit: usize, media_type: Option<&str>) -> 
             "unsupported_media_type",
         ));
     }
-    let bytes = to_bytes(request.into_body(), limit)
-        .await
-        .map_err(|_| ApiError::too_large())?;
+    let mut body = request.into_body();
+    let mut first: Option<Bytes> = None;
+    let mut assembled = Vec::new();
+    let mut len = 0;
+    while let Some(frame) = body.frame().await {
+        let Ok(chunk) = frame.map_err(|_| ApiError::too_large())?.into_data() else {
+            continue;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if chunk.len() > limit - len {
+            return Err(ApiError::too_large());
+        }
+        if len == 0 {
+            len = chunk.len();
+            first = Some(chunk);
+            continue;
+        }
+        len += chunk.len();
+        // Coalesce as frames arrive; one-byte chunks must not accumulate per-frame state.
+        if len > assembled.capacity() {
+            let capacity = size_hint
+                .max(len)
+                .max(assembled.capacity().saturating_mul(2))
+                .min(limit);
+            assembled
+                .try_reserve_exact(capacity - assembled.len())
+                .map_err(|_| ApiError::unavailable())?;
+        }
+        if let Some(first) = first.take() {
+            assembled.extend_from_slice(&first);
+        }
+        assembled.extend_from_slice(&chunk);
+    }
+    let bytes = first.unwrap_or_else(|| Bytes::from(assembled));
     if media_type.is_none() && !bytes.is_empty() {
         return Err(ApiError::invalid());
     }
