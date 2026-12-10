@@ -1,32 +1,30 @@
-# 应用接入与代码接口交接
+# 客户端接入
 
-状态：待实现接口清单；版本 `1.0-draft.1`。这里定义接手者需要新增或修改的接口，不提供实现代码或架构设计。应用源码路径均相对于 `1-app/openless-all/app/`；本次核对基线为本地 2.0 整合分支的 `f37125da`。
+新的 SQLite 导出、V2 设备配对、密钥材料和迁移见 [不透明 V2 合同](opaque-v2.md)。V1 客户端继续使用原接口；新客户端须显式迁移并保存版本、套件和 revision 高水位，不能自动回退。
 
-## 1. 现状与替代边界
+本文定义 OpenLess 应用接入 `1.0-draft.1` 时的本地接口、数据导出和恢复要求。[加密 Usage](service-usage.md)另行定义账本的同意、合并和混合版本兼容要求。
 
-| 当前入口 | 当前行为 | 新合同要求 |
-| --- | --- | --- |
-| `src/lib/ipc/cloud-sync.ts` | status/upload/restore/delete 四个手动接口 | 新的加密同步命令族及明确状态机，保留旧协议迁移边界 |
-| `src-tauri/src/commands/cloud_sync.rs` | 直接委托 Core，无加密密码参数 | 密码仅以一次性本地 IPC 参数进入 Core；不能调用服务器密码验证 |
-| `crates/openless-core/src/cloud_sync.rs` | 使用 Marketplace 登录和 `/me/sync`，发送明文 JSON 快照 | 复用已有 GitHub 登录、独立短期同步会话、加密、版本和幂等语义；仅发送密文 |
-| `cloud_sync_types.rs` | 有限 SyncPreferences；排除渠道、密钥和历史 | 新的加密逻辑文档格式；不能在旧 DTO 加 `apiKey` 字段后继续上传 |
-| `cloud_sync_validation.rs` | 校验旧明文 DTO、2 MiB 上限 | 新 wire 密文校验与客户端解密后的文档校验分开执行 |
-| `cloud_sync_transaction.rs` | 多文件错误回滚，不包含凭据库，也不是跨进程崩溃恢复 | 同一恢复操作协调配置、内存与凭据库，并能在进程退出后继续或回滚 |
-| `src/pages/settings/CloudSyncSection.tsx` | 手动备份/恢复/删除、少量状态 | 显式开启、登录、创建/解锁密码、冲突预览、自动同步状态、独立删除 |
-| `src/styles/global.css` 的 `.ol-cloud-sync*` | 旧卡片布局 | 标题/说明、账号标签/值、按钮间距保持独立，窄窗不挤在一起；不能用字间距补布局问题 |
-| `marketplace.rs` 的 `CLOUD_SYNC_BASE_URL` | 云同步依赖市场主机与固定 9443 端口 | 新服务 origin 独立配置；OAuth client ID 与现有 OpenLess 登录一致；不得误连旧服务后把密钥按旧格式上传 |
+## 1. 服务配置与迁移
 
-旧 `/me/sync` 继续只描述旧手动快照。新用户未同意前不自动迁移。若导入旧备份，先按旧合同校验，在本地与当前数据合并，用户确认后再加密创建新库；旧服务器数据是否删除要单独确认。
+### 服务连接
 
-### Encrypted server integration boundary
+指定账号联调使用 `https://apic.openless.top:9443`。沿用 OpenLess OAuth App 的公开 Client ID `Ov23liyv3nEucG7oMHNE`。OAuth Client Secret 仅写入服务端环境文件。测试前由运行方根据 GitHub numeric ID 确认当前白名单和目标提交。
 
-The encrypted service receives only the `SnapshotUpload` envelope and treats its ciphertext as opaque. Client commit `f71ffd54` adds portable preferences such as `cursorContextEnabled`, `polishContextWindowMinutes`, `polishSkipMaxChars`, `streamingInsert`, `windowsCompositionInput`, `selectionVoice*`, and layout/history/update settings inside the encrypted `preferences` document. The envelope, protocol metadata, OpenAPI schema, and size limits are unchanged; the server must store and return the complete body without decrypting it or adding plaintext preference handling.
+1. 独立配置同步 HTTPS origin，使用 `GET /v1/capabilities` 核对 `protocolVersion=1`、`cryptoProfile=argon2id-xchacha20poly1305-v1` 和 `githubClientId`。从 `/revision` 核对运行提交。
+2. 原生层用现有 OpenLess GitHub 令牌调用 `POST /v1/auth/github` 换取 900 秒会话。已有有效登录时直接交换会话。
+3. 使用同步令牌读取 `GET /v1/me/vault`，保存当前状态和 ETag。按 [HTTP API](http-api.md)、[OpenAPI](openapi.yaml) 和[加密协议](encryption-protocol.md)决定创建、解锁或恢复。
 
-## 2. 新的本地 IPC 合同
+### 旧备份迁移与设置兼容
 
-GitHub 登录统一复用现有 OpenLess OAuth App。已登录时直接在原生层读取已有令牌并交换短期同步会话；下表中的登录命令如保留，只能委托现有登录流程，不创建第二套应用或要求重复授权。退出 OpenLess 账号时同时停止同步、撤销同步会话并清理本机解锁材料。
+旧 `/me/sync` 的手动快照沿用原有接口与用途。导入旧备份时，先按旧合同校验，在本地与当前数据合并，经用户确认后再加密创建新库。旧服务器数据是否删除要单独确认。
 
-统一前缀 `cloud_sync_e2ee_*`。旧四个 `cloud_sync_*` 命令不得悄悄改变语义。所有会异步执行网络/磁盘操作的命令返回任务 ID 或状态；“已开始”不能当成“已成功”。
+`cursorContextEnabled`、`polishContextWindowMinutes`、`polishSkipMaxChars`、`streamingInsert`、`windowsCompositionInput`、`selectionVoice*` 及可移植的布局、历史和更新设置属于密文中的 `preferences` 文档。字段登记由客户端维护。新增此类字段时沿用 V1 `SnapshotUpload`、`payloadSchemaVersion`、codec 和现有限额。需要与旧版应用互操作时，按 [Usage 合同](service-usage.md)保留旧客户端可读取的设置表示。
+
+## 2. 本地 IPC 合同
+
+登录命令委托现有 OpenLess 登录流程。GitHub device code 和 access/refresh token 留在原生层，UI 只接收用户码、验证地址、期限和状态。客户端按 GitHub 返回的 `interval`、`slow_down` 和过期状态结束本次授权。退出账号时停止同步、撤销会话并清理本机解锁材料。
+
+加密同步命令统一使用 `cloud_sync_e2ee_*` 前缀，旧 `cloud_sync_*` 命令保留原语义。异步网络或磁盘操作返回任务 ID 或状态，UI 等待最终结果后再显示成功。
 
 | 命令 | 输入 | 输出与约束 |
 | --- | --- | --- |
@@ -63,13 +61,13 @@ GitHub 验证地址须由原生层核对为官方 device flow 地址后再交给
 - lastSuccessfulSyncAt、pendingOperationId、lastError（稳定 code 与脱敏说明）、recoveryRequired。
 - hasCloudSnapshot：true/false/null；服务不可用或未读取不能写成 false。
 
-Core 发布 `CloudSyncStateChanged`、`CloudSyncConflictDetected`、`CloudSyncRestoreCompleted` 语义事件，由 Tauri 转译为 `cloud-sync-e2ee:state`、`:conflict`、`:restored`。事件携带 sequence、account/vault 归属及 taskId；注销、换账号、取消后的旧事件必须丢弃。新增事件须同步 `events.rs`、`tauri_events.rs`、typed wrapper 与 `contract/backend-2.0.json`。
+Core 发布 `CloudSyncStateChanged`、`CloudSyncConflictDetected`、`CloudSyncRestoreCompleted` 语义事件，由 Tauri 转译为 `cloud-sync-e2ee:state`、`:conflict`、`:restored`。事件携带 sequence、account/vault 归属及 taskId；注销、换账号、取消后的旧事件必须丢弃。新增事件须同步 Core 事件定义、Tauri 桥接、类型化封装和应用的 IPC 合同清单。
 
 冲突 UI 只拿 conflictSetId 和脱敏项目。凭据冲突显示“本机/云端的密钥不同”，选择 local/cloud，不把两把完整密钥回传给 React。服务不提供秘密值差异。
 
 UI 使用稳定 code 对应的本地化错误文本；不能直接显示或记录服务器整段响应。换账号、取消、错误恢复后的诊断也不能泄露密码、令牌或私有数据。
 
-## 3. Core 内部待增加/调整的接口
+## 3. Core 内部接口
 
 以下为职责明确的函数合同名；返回类型均留在 Core，不是新增 HTTP 明文接口。
 
@@ -86,11 +84,13 @@ UI 使用稳定 code 对应的本地化错误文本；不能直接显示或记�
 | `record_sync_change` | origin + logical document IDs + persisted generation → pending status | 保存成功才标脏；恢复来源和无变化写入不再次触发上传 |
 | `run_sync_once` | trigger + account/vault scope → task/receipt | 串行提交、冲突处理、幂等核对及上传中新增变更保留 |
 
-现有 `CredentialStore` 只有 read/write/remove、渠道操作和 active-provider 等接口，不能假定它已经支持全库安全导出或原子恢复。应按明确登记的服务账户导出；为批次导入、备份、恢复及失效验证补足合同和平台实现。禁止直接序列化操作系统 keyring/Keystore 数据文件。
+`CredentialStore` 按明确登记的服务账户导出。批次导入应支持备份、恢复及失效验证，并覆盖目标平台的安全存储实现。禁止直接序列化操作系统 keyring/Keystore 数据文件。
 
 ## 4. 数据源登记与应用动作
 
-| 逻辑文档 kind | 当前源码入口 | 接手时必须补充 |
+下表中的文件名用于定位相应职责，具体路径以接入的应用版本为准。
+
+| 逻辑文档 kind | 应用侧接口和仓储定位 | 导出与恢复要求 |
 | --- | --- | --- |
 | preferences / device_profile | `shared_types.rs`、`preferences.rs`、`settings.rs` | 所有 UserPreferences 字段的三类归属表，保留未知键；经 settings effect plan 应用 |
 | ui_preferences | `src/i18n/index.ts`、`src/lib/fontScale.ts` | UI 存储导入/导出接口和成功后统一更新事件 |
@@ -101,20 +101,15 @@ UI 使用稳定 code 对应的本地化错误文本；不能直接显示或记�
 | history | `history.rs`、`types.rs` | 听写/速记全部逻辑字段，音频本机可用性单独计算，避免重复和删除复活 |
 | activity | `activity.rs` | 统计的来源 ID/增量去重，不将两设备累计值直接相加 |
 
-不能只监听 preferences.json：凭据写入、渠道排序、历史新增/删除、风格图标、词典等都有自己的持久化入口。需要将 `PreferencesChanged`、`CredentialsChanged`、`HistoryChanged`、`VocabularyChanged`、`StylePacksChanged` 及纠错/活动变更统一纳入；缺少对应“保存成功”事件的仓储应新增事件，而非让 React 猜测写入成功。
-
-旧恢复事务只涵盖部分文件；本批要求在实现阶段补齐崩溃恢复与系统凭据库的一致性，不能把旧事务测试通过当成新要求通过。
+把 `PreferencesChanged`、`CredentialsChanged`、`HistoryChanged`、`VocabularyChanged`、`StylePacksChanged` 和纠错、活动等仓储的持久化成功事件纳入变更登记。缺少成功事件的仓储应补充事件，React 根据实际完成状态更新界面。
 
 ## 5. 首次引导和界面间距
 
 - 复用现有服务配置就绪状态，但须区分“配置可读取”“凭据完整”“模型可实际使用”，不以输入框有字符串作为全部就绪。
 - 同步询问的本机提示标记、用户范围确认与 enabled 状态不进入远端快照；恢复配置不得替另一台设备自动同意。
 - 卡片标题/说明保持明确行距，图标与标题间距 12px、标题与说明 8px、段落与操作区 16px、按钮间距 12px。账号标签和用户名相邻，间距 8px，不用 margin-left:auto 拉到两端。
-- 小屏、长用户名、八种界面语言及 125% 字号下检查换行与按钮可达性；不用修改全局 letter-spacing 修复这一块。
-- 实时字幕及字幕动画不在本次变更范围。
+- 在小屏、长用户名、全部支持语言及 125% 字号下检查换行与按钮可达性。行距和间距调整限定在同步卡片。
 
-## 6. 交接完成条件
+## 6. 客户端验收
 
-先完成全部登记、DTO 和接口约束，再分别实现客户端/服务器。联调必须使用 OpenAPI、加密协议互操作向量与需求 A01–A13。所有现有和新增调用点、Tauri command 注册、窗口 capabilities、IPC facade、语义事件及合同测试一起更新。
-
-上线前必须有：真实 GitHub 认证应用归属验证、至少两平台加密互操作、断网/并发/丢响应测试、凭据与文件恢复故障注入、完整排除项检查和开源安全审查。当前文档包没有执行这些实现阶段的验收，也不改变正在运行的旧云同步功能。
+接入时一起更新调用点、Tauri command 注册、窗口 capabilities、IPC facade、语义事件及合同测试。使用 OpenAPI 和固定向量校验互操作，按[联调步骤](server-acceptance.md)和[需求 A01–A13](requirements.md#8-验收条件)记录真实设备的结果。

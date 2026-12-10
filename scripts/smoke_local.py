@@ -80,6 +80,13 @@ def main() -> None:
                             "payloadSchemaVersion": 1, "ciphertextBytes": 65552, "ciphertextSha256": snapshot["ciphertextSha256"],
                             "lastOperationId": "fcad3073-29cc-4dbe-a764-e9de3f5daa7a"}
                 db.execute("INSERT INTO vaults VALUES(?,?,?)", ("12345", json.dumps(metadata), json.dumps(snapshot).encode()))
+            # No Content-Length: the request limit must account for many tiny DATA frames.
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as connection:
+                header = (f"GET /v1/me/vault HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n"
+                          "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                connection.sendall(header.encode() + b"1\r\nx\r\n" * 8193 + b"0\r\n\r\n")
+                with connection.makefile("rb") as response:
+                    assert response.readline().startswith(b"HTTP/1.1 413 ")
             status, headers, _ = request("/v1/me/vault")
             assert status == 200
             upload_headers = {"If-Match": headers["ETag"], "Idempotency-Key": snapshot["operationId"]}

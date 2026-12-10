@@ -17,10 +17,20 @@ with tempfile.TemporaryDirectory(prefix="openless-contract-") as temporary:
                    env={**os.environ, "SYNC_CONTRACT_SAMPLES": str(path)}, check=True)
     samples = json.loads(path.read_text(encoding="utf-8"))
     for sample in samples:
-        response = spec["paths"][sample["path"]][sample["method"]]["responses"][sample["status"]]
-        if "content" in response:
-            schema = {"components": spec["components"], **response["content"]["application/json"]["schema"]}
+        responses = spec["paths"][sample["path"]][sample["method"]]["responses"]
+        response = responses.get(sample["status"], responses.get("default"))
+        if "$ref" in response:
+            prefix = "#/components/responses/"
+            assert response["$ref"].startswith(prefix)
+            response = spec["components"]["responses"][response["$ref"][len(prefix):]]
+        content = response.get("content", {})
+        if "application/json" in content:
+            schema = {"components": spec["components"], **content["application/json"]["schema"]}
             jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(sample["body"])
+        elif "application/octet-stream" in content:
+            assert sample["headers"]["content-type"] == "application/octet-stream"
+            assert 102 <= int(sample["headers"]["content-length"]) <= 16_777_333
+            assert sample["body"] is None
         else:
             assert sample["body"] is None
         for name, header in response.get("headers", {}).items():

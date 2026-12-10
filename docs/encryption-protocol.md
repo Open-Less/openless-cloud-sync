@@ -1,6 +1,8 @@
 # 加密数据协议 v1
 
-状态：合同版本 `1.0-draft.1`；[固定测试向量](../tests/vectors/v1.json) 已由 RustCrypto 与 reference Argon2/libsodium 验证。客户端接入与跨设备验收仍待完成。本文定义字节级互操作要求。HTTP 字段见 [API](http-api.md)；机器定义见 [OpenAPI](openapi.yaml)。
+本文定义 `1.0-draft.1` 的 V1 字节级互操作要求。HTTP 字段见 [API](http-api.md) 和 [OpenAPI](openapi.yaml)。Usage 采用[独立 framing 和 AAD 域](service-usage.md#cryptography-and-bounds)。
+
+新版客户端可显式升级到独立的 [V2 后量子套件](opaque-v2.md#客户端加密套件-1)。V1 历史密文、AAD、密码和 codec 规则不变。
 
 ## 1. 固定密码学配置
 
@@ -34,7 +36,7 @@ XChaCha20-Poly1305 使用扩展 nonce 支持各设备独立生成随机 nonce，
 
 ## 3. 解密后的逻辑快照
 
-The logical snapshot is client-owned plaintext and remains inside the AEAD ciphertext. The client change in commit `f71ffd54` adds portable preference values such as `cursorContextEnabled`, `polishContextWindowMinutes`, `polishSkipMaxChars`, `streamingInsert`, `windowsCompositionInput`, `selectionVoice*`, and layout/history/update settings to the encrypted `preferences` document. These fields do not change `SnapshotUpload`, `payloadSchemaVersion`, the codec, or any protocol size limit. The server must validate only the public envelope, store the complete request bytes, and return those bytes unchanged; it must not decrypt the snapshot or add plaintext preference DTOs, migrations, or field-level handling.
+逻辑文档由客户端管理，整体封装在 AEAD 密文内。可移植设置字段的登记见[客户端接入](client-integration.md#旧备份迁移与设置兼容)。
 
 顶层 UTF-8 JSON 对象：
 
@@ -88,7 +90,7 @@ AAD 是以下**有序数组**的紧凑 JSON UTF-8 字节；不加空白或 BOM�
 | `snapshot` | 沿用当前 vault ID、key ID、盐和固定配置；新 operation ID、新 nonce；以最新基线合并后上传完整快照。 |
 | `password_change` | 已验证当前密码；保持 vault ID，生成新的 key ID、盐、nonce，用新密码派生新密钥，完整重新加密。快照替换与密码代次变化必须在同一成功操作中出现。 |
 
-上传每次使用 CAS；改密码失败或结果未知时保留旧、新密钥的受保护操作状态，先核对 operation receipt，再决定使用哪一个。不能先删旧本机密钥，再发现服务器未收到新密文。
+上传每次使用 CAS。若存在 Usage 快照，客户端应使用[配对改密](service-usage.md#key-epochs-rotation-and-deletion)原子替换两个密文头。改密失败或结果未知时，应保留旧、新密钥的受保护操作状态，先核对 operation receipt，再决定使用哪一个。
 
 其他设备遇到新的 key ID 后，停止旧密钥的待上传动作并进入 `locked`，保留自己的未同步数据。用户用新密码解锁后重新读取、合并再上传；不能拿旧盐/旧 key ID 重新覆盖服务器的新密码代次。
 
@@ -99,8 +101,8 @@ AAD 是以下**有序数组**的紧凑 JSON UTF-8 字节；不加空白或 BOM�
 - 客户端记录每个账号/vault 已接受的最高版本，拒绝回退；服务端向全新设备重放其从未见过的旧有效版本，不能仅靠本协议证明最新性。不得对外声称已解决恶意服务器的全部回滚问题。
 - 备份、错误诊断和运营工具必须保持同一密文边界；“已加密”不能替代认证隔离、版本校验、限额和本地恢复验证。
 
-## 8. 接手实现必须交付的互操作样本
+## 8. 互操作样本
 
-在代码实现阶段交付固定、公开的测试向量文件，包含：规范化密码输入、盐、nonce、账号/vault/key/revision、AAD 的 UTF-8 十六进制、派生密钥、padding 固定样本、combined ciphertext 与恢复 JSON。测试值不得用于生产随机数。
+公开的 [V1 向量](../tests/vectors/v1.json)包含规范化密码输入、盐、nonce、账号/vault/key/revision、AAD 的 UTF-8 十六进制、派生密钥、固定填充、combined ciphertext 与恢复 JSON。[Rust 测试](../tests/crypto_vectors.rs)和 [Python 参考实现](../scripts/interop_vectors.py)分别校验同一向量。生产随机值通过设备 CSPRNG 生成。
 
 至少两个独立实现生成/验证同一向量，并覆盖中文/组合字符密码、跨设备、篡改头部、错密码、错误 nonce 长度、AAD 字段调序、截断标签、非规范 base64、padding 长度伪造与最大体积。仅靠单实现“自己加密再自己解密”不满足验收。
