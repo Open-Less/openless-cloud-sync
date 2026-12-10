@@ -2,8 +2,8 @@
 # Run as root from a reviewed source tree after tests and a native release build.
 set -euo pipefail
 umask 077
-if [[ ${EUID} -ne 0 || $# -lt 3 || $# -gt 5 ]]; then
-    echo 'Usage: sudo bash scripts/install_server.sh DOMAIN CERTIFICATE CERTIFICATE_KEY [HTTPS_PORT] [UPSTREAM_PORT]' >&2
+if [[ ${EUID} -ne 0 || $# -lt 3 || $# -gt 6 ]]; then
+    echo 'Usage: sudo bash scripts/install_server.sh DOMAIN CERTIFICATE CERTIFICATE_KEY [HTTPS_PORT] [UPSTREAM_PORT] [TLS_MODE]' >&2
     exit 2
 fi
 sync_domain=$1
@@ -11,6 +11,7 @@ sync_cert=$2
 sync_key=$3
 sync_https_port=${4:-443}
 sync_upstream_port=${5:-8787}
+sync_tls_mode=${6:-legacy}
 for sync_port in "$sync_https_port" "$sync_upstream_port"; do
     [[ "$sync_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( sync_port <= 65535 )) || { echo 'Invalid port' >&2; exit 2; }
 done
@@ -91,7 +92,7 @@ cleanup() {
     exit "$sync_status"
 }
 trap cleanup EXIT
-python3 "$sync_source/scripts/render_nginx.py" "$sync_domain" "$sync_cert" "$sync_key" --https-port "$sync_https_port" --upstream-port "$sync_upstream_port" > "$sync_stage/nginx.new"
+python3 "$sync_source/scripts/render_nginx.py" "$sync_domain" "$sync_cert" "$sync_key" --https-port "$sync_https_port" --upstream-port "$sync_upstream_port" --tls-mode "$sync_tls_mode" > "$sync_stage/nginx.new"
 sync_activated=true
 install -m 0644 "$sync_stage/nginx.new" "$sync_site"
 ln -sfn "$sync_site" "$sync_enabled"
@@ -105,9 +106,13 @@ curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1
 systemctl reload nginx
 sync_origin="https://$sync_domain"
 [[ "$sync_https_port" == 443 ]] || sync_origin="$sync_origin:$sync_https_port"
+sync_tls_options=()
+if [[ "$sync_tls_mode" == hybrid-required ]]; then
+    sync_tls_options=(--tlsv1.3 --curves X25519MLKEM768:SecP384r1MLKEM1024)
+fi
 # nginx reload returns before its master has finished binding a newly added port.
-curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 15 --resolve "$sync_domain:$sync_https_port:127.0.0.1" "$sync_origin/v1/capabilities" > /dev/null
-curl --fail --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 --max-time 15 --resolve "$sync_domain:$sync_https_port:127.0.0.1" "$sync_origin/source.tar.gz" -o "$sync_stage/published-source.tar.gz"
+curl "${sync_tls_options[@]}" --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 15 --resolve "$sync_domain:$sync_https_port:127.0.0.1" "$sync_origin/v1/capabilities" > /dev/null
+curl "${sync_tls_options[@]}" --fail --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 --max-time 15 --resolve "$sync_domain:$sync_https_port:127.0.0.1" "$sync_origin/source.tar.gz" -o "$sync_stage/published-source.tar.gz"
 cmp "$sync_release/source.tar.gz" "$sync_stage/published-source.tar.gz"
 for sync_file in openless-cloud-sync-backup.service openless-cloud-sync-backup.timer openless-cloud-sync-prune.service openless-cloud-sync-prune.timer; do
     install -m 0644 "$sync_source/deploy/$sync_file" "/etc/systemd/system/$sync_file"

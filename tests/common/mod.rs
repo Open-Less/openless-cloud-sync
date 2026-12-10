@@ -114,7 +114,11 @@ impl Fixture {
             .unwrap()
             .to_bytes()
             .to_vec();
-        let json = if body.is_empty() {
+        let json = if body.is_empty()
+            || headers
+                .get("content-type")
+                .is_some_and(|v| v == "application/octet-stream")
+        {
             Value::Null
         } else {
             serde_json::from_slice(&body).unwrap()

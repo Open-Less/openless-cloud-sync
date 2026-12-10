@@ -1,9 +1,11 @@
+mod opaque;
 mod usage;
 
 use crate::{
     clock,
     error::{ApiError, Result},
-    protocol::{self, DeleteRequest, Metadata, Receipt, Snapshot, UploadKind},
+    opaque as wire,
+    protocol::{self, DeleteRequest, Metadata, Receipt, Snapshot, UploadKind, WireCiphertext},
 };
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -14,26 +16,29 @@ use std::{
 };
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>);
+pub struct Store {
+    db: Arc<Mutex<Connection>>,
+    worker: Arc<tokio::sync::Semaphore>,
+}
 
 #[derive(Clone)]
-pub struct Mutation {
+pub struct Mutation<B = Vec<u8>> {
     pub owner: String,
     pub method: String,
     pub path: String,
     pub if_match: Option<String>,
     pub operation_id: String,
-    pub body: Vec<u8>,
+    pub body: B,
 }
 
-impl Mutation {
+impl<B: AsRef<[u8]>> Mutation<B> {
     pub fn new(
         owner: String,
         method: &str,
         path: &str,
         if_match: Option<String>,
         operation_id: String,
-        body: Vec<u8>,
+        body: B,
     ) -> Self {
         Self {
             owner,
@@ -45,15 +50,21 @@ impl Mutation {
         }
     }
     fn fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
+        self.fingerprint_parts(&[self.body.as_ref()])
+    }
+
+    fn fingerprint_parts(&self, parts: &[&[u8]]) -> String {
+        use aws_lc_rs::digest::{Context, SHA256};
+        let mut digest = Context::new(&SHA256);
         digest.update(
-            serde_json::to_vec(&(&self.method, &self.path, &self.if_match))
+            &serde_json::to_vec(&(&self.method, &self.path, &self.if_match))
                 .expect("fingerprint header"),
         );
-        digest.update([0]);
-        digest.update(&self.body);
-        format!("{digest:x}", digest = digest.finalize())
+        digest.update(&[0]);
+        for part in parts {
+            digest.update(part);
+        }
+        protocol::hex_digest(digest.finish())
     }
 }
 
@@ -65,7 +76,7 @@ impl Store {
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if !(0..=2).contains(&version) {
+        if !(0..=3).contains(&version) {
             return Err(ApiError::unavailable());
         }
         if version == 0 {
@@ -74,17 +85,30 @@ impl Store {
         if version < 2 {
             tx.execute_batch(include_str!("../migrations/002_service_usage.sql"))?;
         }
+        if version < 3 {
+            tx.execute_batch(include_str!("../migrations/003_opaque_vault.sql"))?;
+        }
         tx.commit()?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            worker: Arc::new(tokio::sync::Semaphore::new(1)),
+        })
     }
 
     async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let db = self.0.clone();
+        let permit = self
+            .worker
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::unavailable())?;
+        let db = self.db.clone();
         // A cancelled HTTP response cannot cancel a partially executed transaction.
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut connection = db.lock().map_err(|_| ApiError::unavailable())?;
             f(&mut connection)
         })
@@ -101,13 +125,28 @@ impl Store {
     }
 
     pub async fn metadata(&self, owner: String) -> Result<Metadata> {
-        self.run(move |db| read_metadata(db, &owner)).await
+        self.run(move |db| {
+            let meta = read_metadata(db, &owner)?;
+            require_protocol(&meta, 1)?;
+            Ok(meta)
+        })
+        .await
     }
 
     pub async fn download(&self, owner: String, tag: String) -> Result<Vec<u8>> {
+        self.download_version(owner, tag, 1).await
+    }
+
+    pub(crate) async fn download_version(
+        &self,
+        owner: String,
+        tag: String,
+        version: u32,
+    ) -> Result<Vec<u8>> {
         self.run(move |db| {
             let tx = db.transaction()?;
             let meta = read_metadata(&tx, &owner)?;
+            require_protocol(&meta, version)?;
             if tag != meta.etag() {
                 return Err(ApiError::conflict("revision_conflict", &meta.revision));
             }
@@ -137,14 +176,24 @@ impl Store {
             .await
     }
 
-    pub async fn mutate(&self, request: Mutation) -> Result<(Receipt, bool)> {
+    pub async fn mutate(
+        &self,
+        request: Mutation<impl AsRef<[u8]> + Send + 'static>,
+    ) -> Result<(Receipt, bool)> {
+        let version = if request.path == wire::VAULT { 2 } else { 1 };
+        let route = if version == 2 {
+            OperationRoute::Opaque
+        } else {
+            OperationRoute::Vault
+        };
         self.run(move |db| {
+            let body = request.body.as_ref();
             let limit = if request.method == "PUT" {
                 protocol::MAX_BODY
             } else {
                 protocol::MAX_CONTROL
             };
-            if request.body.len() > limit {
+            if body.len() > limit {
                 return Err(ApiError::too_large());
             }
             protocol::uuid(&request.operation_id)?;
@@ -152,27 +201,31 @@ impl Store {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = clock::now();
             if let Some(prior) = replay(&tx, &request, &fingerprint, now)? {
-                return Ok((prior.vault.ok_or_else(ApiError::unavailable)?, true));
+                return Ok((
+                    prior.for_route(route).ok_or_else(ApiError::unavailable)?,
+                    true,
+                ));
             }
             let tag = protocol::etag(request.if_match.as_deref())?;
             let old = read_metadata(&tx, &request.owner)?;
             let timestamp = clock::wire_timestamp(now)?;
+            let mut v1_salt = None;
             let (meta, receipt, snapshot) = match (request.method.as_str(), request.path.as_str()) {
                 ("PUT", "/v1/me/vault/snapshot") => {
-                    let upload: Snapshot =
-                        serde_json::from_slice(&request.body).map_err(|_| ApiError::invalid())?;
+                    require_protocol(&old, 1)?;
+                    let upload: Snapshot<WireCiphertext<'_>> =
+                        serde_json::from_slice(body).map_err(|_| ApiError::invalid())?;
                     let (meta, receipt) =
                         prepare_vault_upload(&tx, &request, &old, tag, &upload, &timestamp, false)?;
-                    (meta, receipt, Some(&request.body[..]))
+                    v1_salt = Some(upload.kdf.salt);
+                    (meta, receipt, Some(body))
                 }
-                ("DELETE", "/v1/me/vault") => {
+                ("DELETE", "/v1/me/vault" | wire::VAULT) => {
+                    require_protocol(&old, version)?;
                     let delete: DeleteRequest =
-                        serde_json::from_slice(&request.body).map_err(|_| ApiError::invalid())?;
-                    if delete.protocol_version != 1 {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "unsupported_protocol",
-                        ));
+                        serde_json::from_slice(body).map_err(|_| ApiError::invalid())?;
+                    if delete.protocol_version != version {
+                        return Err(protocol::unsupported());
                     }
                     protocol::uuid(&delete.expected_vault_id)?;
                     protocol::uuid(&delete.operation_id)?;
@@ -188,12 +241,16 @@ impl Store {
                         return Err(ApiError::conflict("revision_conflict", &old.revision));
                     }
                     tx.execute("DELETE FROM service_usage WHERE owner=?1", [&request.owner])?;
+                    tx.execute(
+                        "DELETE FROM legacy_vault_salts WHERE owner=?1",
+                        [&request.owner],
+                    )?;
                     let next = protocol::revision(&old.revision)?
                         .checked_add(1)
                         .ok_or_else(|| ApiError::conflict("revision_exhausted", &old.revision))?
                         .to_string();
                     let meta = Metadata {
-                        protocol_version: 1,
+                        protocol_version: version,
                         state: "deleted".into(),
                         owner_github_id: request.owner.clone(),
                         revision: next.clone(),
@@ -219,14 +276,10 @@ impl Store {
                 _ => return Err(ApiError::invalid()),
             };
             write_vault(&tx, &meta, snapshot)?;
-            write_operation(
-                &tx,
-                OperationRoute::Vault,
-                &request.owner,
-                &fingerprint,
-                &receipt,
-                now,
-            )?;
+            if let Some(salt) = v1_salt {
+                save_legacy_salt(&tx, &request.owner, &salt)?;
+            }
+            write_operation(&tx, route, &request.owner, &fingerprint, &receipt, now)?;
             tx.commit()?;
             Ok((receipt, false))
         })
@@ -323,6 +376,10 @@ impl Store {
                 "DELETE FROM service_usage_operations WHERE committed_at<?1",
                 [now - protocol::RETENTION],
             )?;
+            tx.execute(
+                "DELETE FROM opaque_operations WHERE committed_at<?1",
+                [now - protocol::RETENTION],
+            )?;
             tx.execute("DELETE FROM sessions WHERE expires_at<?1", [now - 900])?;
             tx.execute("DELETE FROM rate_events WHERE occurred_at<=?1", [now - 60])?;
             tx.commit()?;
@@ -344,6 +401,41 @@ fn read_metadata(db: &Connection, owner: &str) -> Result<Metadata> {
     value
         .map(|s| from_db(&s))
         .unwrap_or_else(|| Ok(Metadata::empty(owner)))
+}
+fn require_protocol(meta: &Metadata, version: u32) -> Result<()> {
+    if version == 2 && meta.state == "empty" {
+        return Ok(());
+    }
+    if meta.protocol_version != version {
+        return Err(protocol::unsupported());
+    }
+    Ok(())
+}
+
+fn legacy_salt(db: &Connection, owner: &str) -> Result<String> {
+    let salt = db
+        .query_row(
+            "SELECT salt FROM legacy_vault_salts WHERE owner=?1",
+            [owner],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(salt) = salt {
+        return Ok(salt);
+    }
+    // Rows written before migration are populated lazily on a successful replacement.
+    let prior: Vec<u8> =
+        db.query_row("SELECT snapshot FROM vaults WHERE owner=?1", [owner], |r| {
+            r.get(0)
+        })?;
+    let prior: Snapshot<WireCiphertext<'_>> =
+        serde_json::from_slice(&prior).map_err(|_| ApiError::unavailable())?;
+    Ok(prior.kdf.salt)
+}
+
+fn save_legacy_salt(db: &Connection, owner: &str, salt: &str) -> Result<()> {
+    db.execute("INSERT INTO legacy_vault_salts VALUES (?1,?2) ON CONFLICT(owner) DO UPDATE SET salt=excluded.salt WHERE salt<>excluded.salt", params![owner, salt])?;
+    Ok(())
 }
 fn check_cas(meta: &Metadata, tag: &str, base: &str) -> Result<()> {
     if tag != meta.etag() || base != meta.revision {
@@ -377,7 +469,7 @@ fn remember(
     }
     Ok(())
 }
-fn remember_epoch(db: &Connection, owner: &str, upload: &Snapshot) -> Result<()> {
+fn remember_epoch(db: &Connection, owner: &str, upload: &Snapshot<impl AsRef<str>>) -> Result<()> {
     remember(db, owner, "key", &upload.key_id, "invalid_crypto_header")?;
     remember(db, owner, "salt", &upload.kdf.salt, "invalid_crypto_header")
 }
@@ -395,10 +487,10 @@ fn remember_nonce(db: &Connection, owner: &str, key_id: &str, nonce: &str) -> Re
 // Call within the same write transaction that will persist the snapshots and receipts.
 fn prepare_vault_upload(
     tx: &Connection,
-    request: &Mutation,
+    request: &Mutation<impl AsRef<[u8]>>,
     old: &Metadata,
     tag: &str,
-    upload: &Snapshot,
+    upload: &Snapshot<impl AsRef<str>>,
     timestamp: &str,
     rekeys_usage: bool,
 ) -> Result<(Metadata, Receipt)> {
@@ -434,19 +526,13 @@ fn prepare_vault_upload(
             if old.vault_id.as_ref() != Some(&upload.vault_id) {
                 return Err(ApiError::conflict("revision_conflict", &old.revision));
             }
-            let prior: Vec<u8> = tx.query_row(
-                "SELECT snapshot FROM vaults WHERE owner=?1",
-                [&request.owner],
-                |r| r.get(0),
-            )?;
-            let prior: Snapshot =
-                serde_json::from_slice(&prior).map_err(|_| ApiError::unavailable())?;
+            let prior_salt = legacy_salt(tx, &request.owner)?;
             if upload.kind == UploadKind::Snapshot {
-                if upload.kdf.salt != prior.kdf.salt {
+                if upload.kdf.salt != prior_salt {
                     return Err(ApiError::conflict("key_epoch_changed", &old.revision));
                 }
             } else {
-                if upload.key_id == prior.key_id || upload.kdf.salt == prior.kdf.salt {
+                if old.key_id.as_ref() == Some(&upload.key_id) || upload.kdf.salt == prior_salt {
                     return Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
                         "invalid_crypto_header",
@@ -499,6 +585,7 @@ fn to_db(value: &impl serde::Serialize) -> Result<String> {
 enum OperationRoute {
     Vault,
     Usage,
+    Opaque,
 }
 
 impl OperationRoute {
@@ -506,6 +593,7 @@ impl OperationRoute {
         match self {
             Self::Vault => "operations",
             Self::Usage => "service_usage_operations",
+            Self::Opaque => "opaque_operations",
         }
     }
 }
@@ -540,11 +628,22 @@ fn operation(db: &Connection, route: OperationRoute, owner: &str, id: &str) -> R
 struct PriorReceipts {
     vault: Option<Receipt>,
     usage: Option<Receipt>,
+    opaque: Option<Receipt>,
+}
+
+impl PriorReceipts {
+    fn for_route(self, route: OperationRoute) -> Option<Receipt> {
+        match route {
+            OperationRoute::Vault => self.vault,
+            OperationRoute::Usage => self.usage,
+            OperationRoute::Opaque => self.opaque,
+        }
+    }
 }
 
 fn replay(
     db: &Connection,
-    request: &Mutation,
+    request: &Mutation<impl AsRef<[u8]>>,
     fingerprint: &str,
     now: i64,
 ) -> Result<Option<PriorReceipts>> {
@@ -560,8 +659,13 @@ fn replay(
     };
     let vault = prior(OperationRoute::Vault)?;
     let usage = prior(OperationRoute::Usage)?;
-    Ok(if vault.is_some() || usage.is_some() {
-        Some(PriorReceipts { vault, usage })
+    let opaque = prior(OperationRoute::Opaque)?;
+    Ok(if vault.is_some() || usage.is_some() || opaque.is_some() {
+        Some(PriorReceipts {
+            vault,
+            usage,
+            opaque,
+        })
     } else {
         None
     })

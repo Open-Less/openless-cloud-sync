@@ -10,6 +10,7 @@ V1 合同版本为 `1.0-draft.1`。Usage 使用同一 HTTPS origin 上的独立�
 | 4 | [加密协议](encryption-protocol.md) | 密码规则、KDF、密文字节格式、AAD 与密码变更 |
 | 5 | [客户端接入](client-integration.md) | 联调入口、OAuth 配置、Core/Tauri/React 接口与恢复流程 |
 | 6 | [加密 Usage](service-usage.md) | 独立探测、版本、AAD、原子改密与新旧客户端兼容 |
+| 7 | [V2 不透明快照](opaque-v2.md) | 二进制合同、原子迁移、客户端 ML-KEM 套件、压缩及威胁模型 |
 
 ## 实现与交付
 

@@ -3,13 +3,13 @@ use crate::{
     clock,
     config::Config,
     error::{ApiError, Result},
-    protocol,
+    opaque, protocol,
     store::{Mutation, Store},
     usage,
 };
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -19,14 +19,25 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 pub struct AppState {
     pub config: Config,
     pub store: Store,
     pub verifier: Arc<dyn IdentityVerifier>,
-    in_flight: Semaphore,
+    in_flight: Arc<Semaphore>,
+}
+
+struct Download {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Download {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 impl AppState {
     pub fn new(config: Config, store: Store, verifier: Arc<dyn IdentityVerifier>) -> Self {
@@ -34,7 +45,7 @@ impl AppState {
             config,
             store,
             verifier,
-            in_flight: Semaphore::new(8),
+            in_flight: Arc::new(Semaphore::new(8)),
         }
     }
 }
@@ -52,9 +63,11 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Respo
         .flatten()
         .map(str::to_owned);
     let allowed_origin = origin.filter(|o| state.config.allowed_origins.contains(o));
-    let result = match state.in_flight.try_acquire() {
-        Ok(_permit) => {
-            match tokio::time::timeout(Duration::from_secs(60), handle(&state, request)).await {
+    let result = match state.in_flight.clone().try_acquire_owned() {
+        Ok(permit) => {
+            match tokio::time::timeout(Duration::from_secs(60), handle(&state, request, permit))
+                .await
+            {
                 Ok(result) => result,
                 Err(_) => Err(ApiError::unavailable()),
             }
@@ -101,7 +114,11 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Respo
     response
 }
 
-async fn handle(state: &AppState, request: Request) -> Result<Response> {
+async fn handle(
+    state: &AppState,
+    request: Request,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response> {
     if request.uri().query().is_some() {
         return Err(ApiError::invalid());
     }
@@ -177,7 +194,11 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
         );
         return Ok(response);
     }
-    if matches!(path.as_str(), "/v1/capabilities" | usage::FEATURE) && method == Method::GET {
+    if matches!(
+        path.as_str(),
+        "/v1/capabilities" | usage::FEATURE | opaque::FEATURE
+    ) && method == Method::GET
+    {
         state
             .store
             .rate(
@@ -188,6 +209,11 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             )
             .await?;
         read_body(request, protocol::MAX_CONTROL, false).await?;
+        if path == opaque::FEATURE {
+            return Ok(Json(serde_json::json!({"protocolVersion":2,
+                "maxBlobBytes":protocol::MAX_CIPHERTEXT,"maxBodyBytes":opaque::MAX_BODY}))
+            .into_response());
+        }
         if path == usage::FEATURE {
             return Ok(Json(serde_json::json!({"protocolVersion":1,
                 "maxCiphertextBytes":usage::MAX_CIPHERTEXT,"maxBodyBytes":usage::MAX_BODY}))
@@ -219,9 +245,12 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
         return Ok(Json(auth::session(&state.store, account).await?).into_response());
     }
     let known_route = (path == "/v1/auth/session" && method == Method::DELETE)
-        || (path == "/v1/me/vault" && matches!(method, Method::GET | Method::DELETE))
-        || (path == "/v1/me/vault/snapshot" && matches!(method, Method::GET | Method::PUT))
-        || (path.starts_with("/v1/me/operations/") && method == Method::GET)
+        || (matches!(path.as_str(), "/v1/me/vault" | opaque::VAULT)
+            && matches!(method, Method::GET | Method::DELETE))
+        || (matches!(path.as_str(), "/v1/me/vault/snapshot" | opaque::SNAPSHOT)
+            && matches!(method, Method::GET | Method::PUT))
+        || ((path.starts_with("/v1/me/operations/") || path.starts_with(opaque::OPERATIONS))
+            && method == Method::GET)
         || (path == usage::RESOURCE && method == Method::GET)
         || (path == usage::SNAPSHOT && matches!(method, Method::GET | Method::PUT))
         || (path == usage::ROTATE && method == Method::PUT)
@@ -265,7 +294,7 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             state.store.revoke(token_hash).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        ("GET", "/v1/me/vault" | usage::RESOURCE) => {
+        ("GET", "/v1/me/vault" | usage::RESOURCE | opaque::VAULT) => {
             let is_usage = path == usage::RESOURCE;
             let condition = one_header(headers, "if-none-match")?.map(str::to_owned);
             if let Some(tag) = &condition {
@@ -281,12 +310,16 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
                 let tag = metadata.etag();
                 Ok(conditional_json(metadata, tag, condition))
             } else {
-                let metadata = state.store.metadata(owner).await?;
+                let metadata = if path == opaque::VAULT {
+                    state.store.opaque_metadata(owner).await?
+                } else {
+                    state.store.metadata(owner).await?
+                };
                 let tag = metadata.etag();
                 Ok(conditional_json(metadata, tag, condition))
             }
         }
-        ("GET", "/v1/me/vault/snapshot" | usage::SNAPSHOT) => {
+        ("GET", "/v1/me/vault/snapshot" | usage::SNAPSHOT | opaque::SNAPSHOT) => {
             let is_usage = path == usage::SNAPSHOT;
             let header = one_header(headers, "if-match")?;
             let tag = if is_usage {
@@ -298,35 +331,62 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             read_body(request, protocol::MAX_CONTROL, false).await?;
             let bytes = if is_usage {
                 state.store.usage_download(owner, tag.clone()).await?
+            } else if path == opaque::SNAPSHOT {
+                state.store.download_version(owner, tag.clone(), 2).await?
             } else {
                 state.store.download(owner, tag.clone()).await?
             };
+            // Every clone or slice held by Hyper also retains the request slot.
+            let length = bytes.len();
+            let bytes = Bytes::from_owner(Download {
+                bytes,
+                _permit: permit,
+            });
             let mut response = Body::from(bytes).into_response();
+            let media_type = if path == opaque::SNAPSHOT {
+                "application/octet-stream"
+            } else {
+                "application/json"
+            };
             response
                 .headers_mut()
-                .insert("content-type", HeaderValue::from_static("application/json"));
+                .insert("content-type", HeaderValue::from_static(media_type));
+            response.headers_mut().insert(
+                "content-length",
+                length.to_string().parse().expect("byte count"),
+            );
             response
                 .headers_mut()
                 .insert("etag", tag.parse().expect("validated ETag"));
             Ok(response)
         }
-        ("PUT", "/v1/me/vault/snapshot" | usage::SNAPSHOT | usage::ROTATE)
-        | ("DELETE", "/v1/me/vault") => {
+        ("PUT", "/v1/me/vault/snapshot" | usage::SNAPSHOT | usage::ROTATE | opaque::SNAPSHOT)
+        | ("DELETE", "/v1/me/vault" | opaque::VAULT) => {
             let tag = one_header(headers, "if-match")?.map(str::to_owned);
             let id = one_header(headers, "idempotency-key")?
                 .ok_or_else(ApiError::invalid)?
                 .to_owned();
             protocol::uuid(&id)?;
-            let limit = if path == usage::SNAPSHOT {
+            let limit = if path == opaque::SNAPSHOT {
+                opaque::MAX_BODY
+            } else if path == usage::SNAPSHOT {
                 usage::MAX_BODY
             } else if method == Method::PUT {
                 protocol::MAX_BODY
             } else {
                 protocol::MAX_CONTROL
             };
-            let bytes = read_body(request, limit, true).await?;
+            let bytes = if path == opaque::SNAPSHOT {
+                read_wire(request, limit, Some("application/octet-stream")).await?
+            } else {
+                read_body(request, limit, true).await?
+            };
             let mutation = Mutation::new(owner, method.as_str(), &path, tag, id, bytes);
             match path.as_str() {
+                opaque::SNAPSHOT => {
+                    let (receipt, replayed) = state.store.opaque_mutate(mutation).await?;
+                    Ok(receipt_json(receipt, replayed))
+                }
                 usage::SNAPSHOT => {
                     let (receipt, replayed) = state
                         .store
@@ -349,6 +409,12 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             protocol::uuid(&id)?;
             read_body(request, protocol::MAX_CONTROL, false).await?;
             Ok(Json(state.store.usage_operation(owner, id).await?).into_response())
+        }
+        ("GET", _) if path.starts_with(opaque::OPERATIONS) => {
+            let id = path[opaque::OPERATIONS.len()..].to_owned();
+            protocol::uuid(&id)?;
+            read_body(request, protocol::MAX_CONTROL, false).await?;
+            Ok(Json(state.store.opaque_operation(owner, id).await?).into_response())
         }
         _ => {
             let id = path
@@ -412,7 +478,11 @@ fn bearer(headers: &HeaderMap) -> Result<&str> {
     }
     Ok(token)
 }
-async fn read_body(request: Request, limit: usize, json: bool) -> Result<Vec<u8>> {
+async fn read_body(request: Request, limit: usize, json: bool) -> Result<Bytes> {
+    read_wire(request, limit, json.then_some("application/json")).await
+}
+
+async fn read_wire(request: Request, limit: usize, media_type: Option<&str>) -> Result<Bytes> {
     if let Some(length) = one_header(request.headers(), "content-length")? {
         let length = length.parse::<u64>().map_err(|_| ApiError::invalid())?;
         if length > limit as u64 {
@@ -425,13 +495,13 @@ async fn read_body(request: Request, limit: usize, json: bool) -> Result<Vec<u8>
             "unsupported_media_type",
         ));
     }
-    if json
+    if let Some(media_type) = media_type
         && !one_header(request.headers(), "content-type")?.is_some_and(|v| {
             v.split(';')
                 .next()
                 .unwrap_or("")
                 .trim()
-                .eq_ignore_ascii_case("application/json")
+                .eq_ignore_ascii_case(media_type)
         })
     {
         return Err(ApiError::new(
@@ -442,8 +512,8 @@ async fn read_body(request: Request, limit: usize, json: bool) -> Result<Vec<u8>
     let bytes = to_bytes(request.into_body(), limit)
         .await
         .map_err(|_| ApiError::too_large())?;
-    if !json && !bytes.is_empty() {
+    if media_type.is_none() && !bytes.is_empty() {
         return Err(ApiError::invalid());
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }

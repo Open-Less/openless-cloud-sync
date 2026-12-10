@@ -1,5 +1,7 @@
 # Encrypted service Usage sidecar — protocol 1
 
+For an explicitly upgraded vault, [V2 carries Usage inside its atomic client-encrypted bundle](opaque-v2.md#从-v1--usage-转换). Until migration this sidecar retains its original wire contract. Its existing receipts and exact retries remain available afterwards.
+
 This is a separate resource on the same HTTPS origin as encrypted V1 sync. The existing V1 capabilities, vault, snapshot and receipt response shapes and limits do not change. An old client can continue to restore and replace its V1 settings/history snapshot without seeing or touching Usage. V1 `activity` (`sourceDeviceId` / date / `count`, `chars`, `durationMs`) is not service Usage. Do not place unsupported values (including Beta `pipelineMode=deepseek`) into a V1 snapshot; legacy-safe preferences are a client responsibility. `voiceActivationHotkeyLinked` is device-local.
 
 ## Discovery, requests and recovery

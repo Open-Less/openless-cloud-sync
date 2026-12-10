@@ -2,6 +2,8 @@
 
 合同版本 `1.0-draft.1`。字段见 [OpenAPI](openapi.yaml)，加密字节见[加密协议](encryption-protocol.md)。[加密 Usage](service-usage.md)沿用 V1 身份并使用独立的功能探测、快照与回执。
 
+[V2 不透明快照](opaque-v2.md)使用独立路由；未升级的库不改变本页合同。显式迁移后，V1 数据入口返回已有的 `unsupported_protocol`，已有回执和原样重放继续有效。
+
 `https://sync.openless.example` 是保留示例域名。接入前按[服务连接](client-integration.md#服务连接)核验目标 HTTPS origin 和 GitHub OAuth Client ID。旧 `/me/sync` 的手动快照沿用原合同。
 
 ## 1. 通用约束

@@ -13,6 +13,8 @@ from nacl.bindings import (
     crypto_aead_xchacha20poly1305_ietf_encrypt as encrypt,
     crypto_aead_xchacha20poly1305_ietf_decrypt as decrypt,
 )
+from nacl.exceptions import CryptoError
+import interop_v2
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,12 +109,67 @@ def usage_vector() -> dict:
             "snapshot": snapshot}
 
 
+def strict_b64(value, maximum):
+    if len(value) > (maximum * 4 + 2) // 3:
+        raise ValueError("base64 exceeds limit")
+    raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+    if len(raw) > maximum or b64(raw) != value:
+        raise ValueError("noncanonical base64url")
+    return raw
+
+
+def verify_negative_v1(vector, usage):
+    snapshot = vector["snapshot"]
+    maximum = 1_048_592 if usage else 16_777_232
+    key = bytes.fromhex(vector["derivedKeyHex"])
+    aad = json.loads(bytes.fromhex(vector["aadUtf8Hex"]))
+    nonce = strict_b64(snapshot["nonce"], 24)
+    body = strict_b64(snapshot["ciphertext"], maximum)
+
+    def reject(operation):
+        try:
+            operation()
+        except (ValueError, CryptoError):
+            return
+        raise AssertionError("malformed legacy fixture accepted")
+
+    def open_frame(ciphertext, header):
+        if len(ciphertext) > maximum or len(ciphertext) < 65552 or (len(ciphertext) - 16) % 65536:
+            raise ValueError("invalid ciphertext size")
+        frame = decrypt(ciphertext, compact(header), nonce, key)
+        size = struct.unpack_from(">I", frame)[0]
+        if size > min(len(frame) - 4, 15_728_640):
+            raise ValueError("invalid plaintext size")
+        return json.loads(frame[4:4 + size])
+
+    assert open_frame(body, aad) == vector["recoveredJson"]
+    for index, value in [(2, "other-domain"), (3, "54321"),
+                         (4, "ad8940b8-854c-4e37-9d74-77d01c5877e2"), (7, "9007199254740994")]:
+        changed = aad.copy()
+        changed[index] = value
+        reject(lambda: open_frame(body, changed))
+    reordered = aad.copy()
+    reordered[3], reordered[4] = reordered[4], reordered[3]
+    reject(lambda: open_frame(body, reordered))
+    reject(lambda: open_frame(body[:-1], aad))
+    reject(lambda: open_frame(bytes(maximum + 1), aad))
+    reject(lambda: strict_b64(snapshot["ciphertext"] + "=", maximum))
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    encoded = snapshot["ciphertext"]
+    reject(lambda: strict_b64(encoded[:-1] + alphabet[alphabet.index(encoded[-1]) + 1], maximum))
+    reject(lambda: open_frame(encrypt(b"\xff" * 65536, compact(aad), nonce, key), aad))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="Regenerate fixed public TEST fixtures")
     args = parser.parse_args()
     expected = {"formatVersion": 1, "vectors": [vector("云同步Cafe\u0301-Vector2026!", 0), vector("测试A9-Interoperability!", 1)]}
-    for name, value in [("v1.json", expected), ("service-usage-v1.json", usage_vector())]:
+    usage = usage_vector()
+    for vector_v1 in expected["vectors"]:
+        verify_negative_v1(vector_v1, False)
+    verify_negative_v1(usage, True)
+    for name, value in [("v1.json", expected), ("service-usage-v1.json", usage)]:
         path = ROOT / "tests/vectors" / name
         if args.write:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +177,9 @@ def main() -> None:
         else:
             assert json.loads(path.read_text(encoding="utf-8")) == value, f"Independent implementation disagrees with {name}"
     print("PASS: reference Argon2 + libsodium; 2 fixed V1 vectors and 1 fixed service Usage vector")
+    vector_v2, expected_v2 = interop_v2.verify()
+    assert vector_v2["expected"] == expected_v2
+    print("PASS: V2 ML-KEM-1024 + HKDF + libsodium + DEFLATE shared vector and negative cases")
 
 
 if __name__ == "__main__":

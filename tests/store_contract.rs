@@ -346,7 +346,7 @@ async fn v1_upgrade_is_atomic_and_keeps_live_snapshot_and_receipt() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     assert_eq!(
         migrated
@@ -360,4 +360,57 @@ async fn v1_upgrade_is_atomic_and_keeps_live_snapshot_and_receipt() {
         .await
         .unwrap();
     assert_eq!(serde_json::to_value(after).unwrap(), receipt);
+}
+
+#[tokio::test]
+async fn schema_three_migration_rolls_back_without_rewriting_schema_two_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("previous.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../migrations/001_initial.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../migrations/002_service_usage.sql"))
+        .unwrap();
+    let bytes = sample("11");
+    let snapshot: Snapshot = serde_json::from_slice(&bytes).unwrap();
+    let mut head = Metadata::empty("11");
+    head.state = "active".into();
+    head.revision = "1".into();
+    head.vault_id = Some(snapshot.vault_id);
+    head.key_id = Some(snapshot.key_id);
+    head.ciphertext_sha256 = Some(snapshot.ciphertext_sha256);
+    head.ciphertext_bytes = 65_552;
+    head.payload_schema_version = Some(1);
+    db.execute(
+        "INSERT INTO vaults VALUES ('11', ?1, ?2)",
+        rusqlite::params![serde_json::to_string(&head).unwrap(), bytes],
+    )
+    .unwrap();
+    db.execute("CREATE TABLE legacy_vault_salts(dummy INTEGER)", [])
+        .unwrap();
+    assert!(Store::open(&path).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='opaque_operations'",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TABLE legacy_vault_salts", []).unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.metadata("11".into()).await.unwrap().etag(),
+        head.etag()
+    );
+    assert_eq!(
+        store.download("11".into(), head.etag()).await.unwrap(),
+        bytes
+    );
 }

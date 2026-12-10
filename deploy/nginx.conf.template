@@ -6,12 +6,12 @@ limit_conn_zone $binary_remote_addr zone=openless_sync_per_ip:10m;
 limit_conn_zone $server_name zone=openless_sync_total:1m;
 
 server {
-    listen __HTTPS_PORT__ ssl;
-    listen [::]:__HTTPS_PORT__ ssl;
+    listen __HTTPS_PORT__ ssl__TLS_DEFAULT__;
+    listen [::]:__HTTPS_PORT__ ssl__TLS_DEFAULT__;
     server_name __DOMAIN__;
     ssl_certificate __CERTIFICATE__;
     ssl_certificate_key __CERTIFICATE_KEY__;
-    ssl_protocols TLSv1.2 TLSv1.3;
+    __TLS_POLICY__
     server_tokens off;
     access_log off;
     # Keep nginx from logging request lines or Authorization at debug/error level.

@@ -1,12 +1,13 @@
 use super::{
     Mutation, OperationRoute, Store, from_db, operation, prepare_vault_upload, read_metadata,
-    remember_nonce, replay, state_conflict, to_db, write_operation, write_vault,
+    remember_nonce, replay, require_protocol, save_legacy_salt, state_conflict, to_db,
+    write_operation, write_vault,
 };
 use crate::{
     clock,
     config::UsageMode,
     error::{ApiError, Result},
-    protocol::{self, Metadata, Receipt, UploadKind},
+    protocol::{self, Metadata, Receipt, UploadKind, WireCiphertext},
     usage::{self, Rotation, RotationReceipt, UsageMetadata, UsageSnapshot, UsageState},
 };
 use axum::http::StatusCode;
@@ -45,11 +46,12 @@ impl Store {
 
     pub(crate) async fn usage_mutate(
         &self,
-        request: Mutation,
+        request: Mutation<impl AsRef<[u8]> + Send + 'static>,
         mode: UsageMode,
     ) -> Result<(Receipt, bool)> {
         self.run(move |db| {
-            if request.body.len() > usage::MAX_BODY {
+            let body = request.body.as_ref();
+            if body.len() > usage::MAX_BODY {
                 return Err(ApiError::too_large());
             }
             let fingerprint = request.fingerprint();
@@ -58,17 +60,18 @@ impl Store {
             if let Some(prior) = replay(&tx, &request, &fingerprint, now)? {
                 return Ok((prior.usage.ok_or_else(ApiError::unavailable)?, true));
             }
+            let vault = read_metadata(&tx, &request.owner)?;
+            require_protocol(&vault, 1)?;
             if mode == UsageMode::Rescue {
                 return Err(ApiError::unavailable());
             }
             let tag = usage::etag(request.if_match.as_deref())?;
-            let upload: UsageSnapshot =
-                serde_json::from_slice(&request.body).map_err(|_| ApiError::invalid())?;
+            let upload: UsageSnapshot<WireCiphertext<'_>> =
+                serde_json::from_slice(body).map_err(|_| ApiError::invalid())?;
             let size = upload.validate(&request.owner)?;
             if upload.operation_id != request.operation_id {
                 return Err(ApiError::invalid());
             }
-            let vault = read_metadata(&tx, &request.owner)?;
             if vault.state != "active" {
                 return Err(state_conflict(&vault));
             }
@@ -81,14 +84,7 @@ impl Store {
             }
             check_usage_cas(&old, tag, &upload.base_revision)?;
             let timestamp = clock::wire_timestamp(now)?;
-            let receipt = write_usage(
-                &tx,
-                &upload,
-                size,
-                &request.body,
-                &timestamp,
-                UploadKind::Snapshot,
-            )?;
+            let receipt = write_usage(&tx, &upload, size, body, &timestamp, UploadKind::Snapshot)?;
             write_operation(
                 &tx,
                 OperationRoute::Usage,
@@ -103,9 +99,13 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn rotate_usage(&self, request: Mutation) -> Result<(RotationReceipt, bool)> {
+    pub(crate) async fn rotate_usage(
+        &self,
+        request: Mutation<impl AsRef<[u8]> + Send + 'static>,
+    ) -> Result<(RotationReceipt, bool)> {
         self.run(move |db| {
-            if request.body.len() > protocol::MAX_BODY {
+            let body = request.body.as_ref();
+            if body.len() > protocol::MAX_BODY {
                 return Err(ApiError::too_large());
             }
             let fingerprint = request.fingerprint();
@@ -123,8 +123,10 @@ impl Store {
                 ));
             }
             let tag = protocol::etag(request.if_match.as_deref())?;
-            let rotation: Rotation =
-                serde_json::from_slice(&request.body).map_err(|_| ApiError::invalid())?;
+            let old = read_metadata(&tx, &request.owner)?;
+            require_protocol(&old, 1)?;
+            let rotation: Rotation<'_> =
+                serde_json::from_slice(body).map_err(|_| ApiError::invalid())?;
             let usage_tag = usage::etag(Some(&rotation.usage_if_match))?;
             let upload = rotation.vault_snapshot;
             let usage_upload = rotation.usage_snapshot;
@@ -136,7 +138,6 @@ impl Store {
                 return Err(ApiError::invalid());
             }
             let size = usage_upload.validate(&request.owner)?;
-            let old = read_metadata(&tx, &request.owner)?;
             let timestamp = clock::wire_timestamp(now)?;
             // V1 validation and nonce reservation share a transaction with Usage CAS and data.
             let (meta, vault_receipt) =
@@ -147,6 +148,7 @@ impl Store {
                 return Err(ApiError::conflict("usage_empty", &old_usage.revision));
             }
             write_vault(&tx, &meta, Some(to_db(&upload)?.as_bytes()))?;
+            save_legacy_salt(&tx, &request.owner, &upload.kdf.salt)?;
             let usage_receipt = write_usage(
                 &tx,
                 &usage_upload,
@@ -192,7 +194,8 @@ pub(super) fn has_snapshot(db: &Connection, owner: &str) -> Result<bool> {
     )?)
 }
 
-fn read_usage(db: &Connection, vault: &Metadata) -> Result<UsageMetadata> {
+pub(super) fn read_usage(db: &Connection, vault: &Metadata) -> Result<UsageMetadata> {
+    require_protocol(vault, 1)?;
     if vault.state != "active" {
         let error = state_conflict(vault);
         return Err(ApiError::new(StatusCode::NOT_FOUND, error.code));
@@ -227,7 +230,7 @@ fn check_usage_cas(meta: &UsageMetadata, tag: &str, base: &str) -> Result<()> {
 
 fn write_usage(
     db: &Connection,
-    upload: &UsageSnapshot,
+    upload: &UsageSnapshot<impl AsRef<str>>,
     size: usize,
     body: &[u8],
     timestamp: &str,

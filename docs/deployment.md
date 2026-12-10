@@ -38,7 +38,7 @@ bash scripts/deploy.sh SSH_HOST sync.example.com /etc/letsencrypt/live/sync.exam
 
 第六、七个参数分别是 HTTPS 和内部端口，例如 `COMMIT_SHA 9443 8788`，对应 `SYNC_BIND=127.0.0.1:8788`。默认端口为 443 和 8787。端口必须不同、未被其他服务占用，且环境文件中的回环端口与脚本参数匹配。防火墙只对外开放 HTTPS 端口。
 
-安装创建独立用户、目录和 systemd 单元，检查 nginx 并启用 HTTPS 虚拟主机。发布目录名含时间和二进制 SHA-256 前缀，目录内保留完整 Git 提交号和对应源码归档。服务在接收请求前创建数据库或事务迁移到 schema v2。安装失败时脚本尝试恢复上个发布链接、主单元和 nginx 配置。数据库保留迁移后的状态，旧程序可能无法启动。按 [Usage 救援流程](#usage-分阶段启用与救援)处理跨 schema 的失败。
+安装创建独立用户、目录和 systemd 单元，检查 nginx 并启用 HTTPS 虚拟主机。发布目录名含时间和二进制 SHA-256 前缀，目录内保留完整 Git 提交号和对应源码归档。服务在接收请求前创建数据库或事务迁移到 schema v3；此步骤不转换任何账号的密文。安装失败时脚本尝试恢复上个发布链接、主单元和 nginx 配置。数据库保留迁移后的状态；旧程序拒绝打开 v3 库。上线前准备可读当前 schema 的救援包，最后一次已验证写入后不得用旧备份作为常规回退。
 
 | 位置 | 内容 |
 | --- | --- |
@@ -67,6 +67,20 @@ systemctl show -p Result openless-cloud-sync-backup.service openless-cloud-sync-
 HTTPS 首页提供 `/license`、`/source.tar.gz`、`/revision` 和 `/third-party-notices`。源码归档从同一干净 Git 提交生成，包含构建所需清单、锁文件、源码、迁移、测试和部署脚本。生产配置和数据库放在工作树外。发布修改版时保留这些入口和与当前二进制对应的源码。
 
 HTTPS 在本机 nginx 终止，服务仅允许回环连接和符合 HTTPS 代理约束的请求，本地健康检查除外。保持内网端口关闭公网访问，按需配置精确的 HTTPS Origin，并使可信 nginx 覆盖 `X-Real-IP`。证书由已有证书管理器续期，之后 reload nginx。DNS 和其他虚拟主机由各自运行方管理。
+
+## 混合后量子 TLS
+
+`deploy.sh` 的第八个参数（`install_server.sh` 的第六个参数）为 TLS 策略。混合模式要求支持 `ssl_conf_command` 的 nginx（≥1.19.4）及链接了支持相应群组的 OpenSSL（≥3.5）；`openssl version` 只说明 CLI 的版本，务必检查 `nginx -V`、`nginx -t` 和真实协商结果。
+
+| 策略 | 握手政策 |
+| --- | --- |
+| `legacy`（默认） | 保持已有 TLS 1.2/1.3 策略，不对群组作保证。 |
+| `hybrid-compatible` | TLS 1.3 可协商 `X25519MLKEM768` 或 `SecP384r1MLKEM1024`，保留传统组和 TLS 1.2 以兼容旧客户端；客户端必须把传统连接识别为兼容模式。 |
+| `hybrid-required` | 专用端口/监听器、TLS 1.3、仅上述两个混合组；禁用会话缓存、票据和 0-RTT。普通 X25519 和 TLS 1.2 应在握手失败。健康检查所用 curl 也必须支持 `--curves` 和两个组。 |
+
+严格监听端口不要与允许传统 TLS 的其他虚拟主机共享。同一个 origin 的 V2 pin 不能根据服务器自报能力降为兼容模式；支持严格策略的客户端只提供允许的混合组或验证实际协商群组，不能在错误后重新用传统 TLS 请求。CDN/反代终止 TLS 时策略从实际接收公网连接的入口开始执行；内侧 nginx 的能力不能证明公网入口使用混合组。仍用传统证书签名；传输 KEX 升级不改变历史 V1 数据加密。
+
+本机脚本使用合成证书和临时 SQLite 验证握手：`python3 scripts/check_nginx.py --tls-mode hybrid-required --openssl /path/to/openssl`；兼容模式也要测试。正式开启前从外部对实际域名/端口分别强制两个混合组和传统组，按表核验正反用例。V2 包含 Usage 时，V1 专用的 `SYNC_SERVICE_USAGE_MODE=rescue` 不能按内容识别 V2 写入；需暂停 V2 时可在受控 HTTPS 入口拒绝 V2 snapshot `PUT`，保留下载、回执与可靠的删除流程，确认未提交状态仍由客户端处理。
 
 ## 备份、到期与恢复
 

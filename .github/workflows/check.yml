@@ -39,6 +39,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nginx
           python scripts/check_nginx.py
+          docker run --rm -v "$PWD:/sync:ro" -w /sync debian:13-slim sh -ec '
+            apt-get update
+            apt-get install -y --no-install-recommends ca-certificates nginx openssl python3
+            python3 scripts/check_nginx.py --tls-mode hybrid-compatible
+            python3 scripts/check_nginx.py --tls-mode hybrid-required
+          '
       - if: runner.os == 'Linux'
         run: |
           cargo install cargo-audit --locked --version 0.22.2

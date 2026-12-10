@@ -20,6 +20,7 @@ cargo build --release --locked
 
 - [V1 加密库](docs/http-api.md)提供账号隔离、短期会话、版本化读写、幂等回执和删除墓碑。
 - [加密 Usage](docs/service-usage.md)使用独立快照和版本，并与 V1 库原子改密。服务端默认 `rescue` 模式暂停新的普通 Usage 写入。
+- [V2 不透明快照](docs/opaque-v2.md)支持二进制 CAS 存储与 V1/Usage 原子升级；客户端套件使用 ML-KEM-1024，Rust 与 Python 提供字节级互操作向量。
 - [部署与运维](docs/deployment.md)说明 HTTPS 入口、不可变发布版本和 7 天灾备清除上限。
 
 ## 开发与验证
@@ -43,6 +44,8 @@ python3 -m venv .venv
 .venv/bin/python scripts/check_nginx.py
 cargo audit --deny warnings
 ```
+
+本地性能对照用 `python3 scripts/bench_sync.py PATH_TO_RELEASE_BINARY --version 1` 对变更前后运行；同一新版二进制再用 `--version 2` 测量二进制路由。脚本只使用独立临时库和合成密文，输出 PUT/GET 中位数、P95、有效 blob 吞吐和服务进程峰值 RSS。混合 TLS 的验证参数见[部署](docs/deployment.md#混合后量子-tls)。
 
 Windows 使用 `.venv\Scripts\python.exe`。依赖审计需要安装 `cargo-audit`，版本见 CI。生产备份脚本使用 Python 3.9+ 标准库。测试覆盖范围及真实客户端联调条件见[验收](docs/server-acceptance.md)。
 

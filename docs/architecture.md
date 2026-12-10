@@ -10,12 +10,15 @@
 | `src/auth.rs` | 现有 OpenLess GitHub OAuth App 核验、numeric ID、900 秒随机同步令牌 |
 | `src/protocol.rs` | 严格 DTO、uint64 十进制版本、UUIDv4、固定 cryptoProfile、规范 base64url、密文哈希和长度 |
 | `src/store.rs` | V1 快照、CAS、重放、墓碑、反重用记录、会话、持久化限流和启动迁移 |
+| `src/opaque.rs`、`src/store/opaque.rs` | V2 固定传输头、blob 持久化、V1/Usage 原子升级、V2 版本锁定 |
 | `src/usage.rs`、`src/store/usage.rs` | Usage 封装、独立 ETag、快照和回执，以及与 V1 的原子配对改密 |
 | `src/config.rs` | 环境配置和启动时校验；生产只绑定回环地址 |
-| `migrations/001_initial.sql`、`migrations/002_service_usage.sql` | 启动事务将空库或 schema v1 迁移到 schema v2。高于 v2 的库拒绝打开 |
+| `migrations/` | 启动事务将空库、schema v1/v2 迁移到 schema v3。高于 v3 的库拒绝打开 |
 | `scripts/`、`deploy/` | 验证、备份与清理、版本化部署、systemd 与 nginx 配置 |
 
 每个账号最多保留一份可读的 V1 快照和一份 Usage 快照。V1 库状态为 `empty`、`active` 或 `deleted`。V1 从版本 `"0"` 开始，删除和重建后继续递增。Usage 在当前 vault 内独立计版本，重建 vault 后从 `"0"` 开始。版本按十进制文本存储并以 Rust `u64` 校验。
+
+用户显式升级后只保留一份 [V2 blob](opaque-v2.md)；V1 与 Usage 的既有回执继续留存。升级在同一事务中 CAS 两个 legacy 头、切换协议并删除旧正文；墓碑也保留已升级协议。V2 不读取 codec、套件、明文分段长度或 SQLite 客户端 schema。schema v3 新增独立盐缓存；已有行只在下一次成功写入时填充，之后核对代次不必读取上一份大 BLOB。HTTP 上传复用 `Bytes`；V1 以固定缓冲做严格 Base64url 解码与 SHA-256，V2 对二进制段计算一次摘要并借用原正文存储。SQLite 写入仍使用安全的参数绑定，读取使用一个受额度约束的拥有式缓冲；下载缓冲的最后一份引用释放时才归还并发额度。等待 SQLite 的请求不占用阻塞线程。
 
 快照写入使用 `BEGIN IMMEDIATE`，在同一事务中检查回执、比较版本、记录 nonce 并提交快照或墓碑。V1 和 Usage 共享账号内的操作 ID，以及同一 key 的 nonce 重用检查。[配对改密](service-usage.md#key-epochs-rotation-and-deletion)同时提交两份快照和回执。旧版删除入口也会清除关联 Usage 密文。SQLite 操作在阻塞线程池中运行，HTTP 取消后已开始的事务仍可能完成。客户端按[回执规则](http-api.md#6-操作回执与结果未知)核对结果。
 

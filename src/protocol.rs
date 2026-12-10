@@ -1,8 +1,9 @@
 use crate::error::{ApiError, Result};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64_simd::{AsOut, URL_SAFE_NO_PAD as SIMD_BASE64};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 pub const MAX_BODY: usize = 25_165_824;
 pub const MAX_CONTROL: usize = 8192;
@@ -10,6 +11,10 @@ pub const MAX_CIPHERTEXT: usize = 16_777_232;
 pub const MAX_JSON: usize = 15_728_640;
 pub const PROFILE: &str = "argon2id-xchacha20poly1305-v1";
 pub const RETENTION: i64 = 604800;
+
+pub(crate) fn unsupported() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "unsupported_protocol")
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -25,7 +30,7 @@ pub struct Kdf {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Snapshot {
+pub struct Snapshot<C = String> {
     pub protocol_version: u32,
     pub payload_schema_version: u32,
     pub owner_github_id: String,
@@ -41,7 +46,17 @@ pub struct Snapshot {
     pub codec: String,
     pub nonce: String,
     pub ciphertext_sha256: String,
-    pub ciphertext: String,
+    pub ciphertext: C,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct WireCiphertext<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl AsRef<str> for WireCiphertext<'_> {
+    fn as_ref(&self) -> &str {
+        self.0.as_ref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -123,7 +138,17 @@ pub struct Receipt {
 }
 
 pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex_digest(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))
+}
+
+pub(crate) fn hex_digest(digest: aws_lc_rs::digest::Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0; 64];
+    for (&byte, pair) in digest.as_ref().iter().zip(hex.as_chunks_mut::<2>().0) {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 15)];
+    }
+    std::str::from_utf8(&hex).expect("ASCII digest").into()
 }
 
 pub fn revision(value: &str) -> Result<u64> {
@@ -141,7 +166,10 @@ pub fn uuid(value: &str) -> Result<()> {
     let id = uuid::Uuid::parse_str(value).map_err(|_| ApiError::invalid())?;
     if id.get_version_num() != 4
         || id.get_variant() != uuid::Variant::RFC4122
-        || id.to_string() != value
+        || id
+            .hyphenated()
+            .encode_lower(&mut uuid::Uuid::encode_buffer())
+            != value
     {
         return Err(ApiError::invalid());
     }
@@ -166,42 +194,95 @@ pub fn etag(value: Option<&str>) -> Result<&str> {
 
 pub fn decode(value: &str, bytes: Option<usize>) -> Result<Vec<u8>> {
     let decoded = URL_SAFE_NO_PAD.decode(value).map_err(|_| crypto_error())?;
-    if bytes.is_some_and(|expected| decoded.len() != expected)
-        || URL_SAFE_NO_PAD.encode(&decoded) != value
-    {
+    if bytes.is_some_and(|expected| decoded.len() != expected) {
         return Err(crypto_error());
     }
     Ok(decoded)
 }
 
-fn crypto_error() -> ApiError {
+pub(crate) fn crypto_error() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_crypto_header")
 }
 
-impl Snapshot {
+pub(crate) fn validate_legacy_header(
+    versions: (u32, u32),
+    owner: &str,
+    claimed_owner: &str,
+    ids: [&str; 3],
+    base: &str,
+    next: &str,
+) -> Result<()> {
+    if versions != (1, 1) {
+        return Err(unsupported());
+    }
+    if revision(claimed_owner)? == 0 {
+        return Err(ApiError::invalid());
+    }
+    if claimed_owner != owner {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "owner_mismatch"));
+    }
+    for id in ids {
+        uuid(id)?;
+    }
+    let expected = revision(base)?
+        .checked_add(1)
+        .ok_or_else(|| ApiError::conflict("revision_exhausted", base))?;
+    if revision(next)? != expected {
+        return Err(ApiError::invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_base64<const N: usize>(value: &str) -> Result<()> {
+    if value.len() != SIMD_BASE64.encoded_length(N) {
+        return Err(crypto_error());
+    }
+    let mut decoded = [0; N];
+    SIMD_BASE64
+        .decode(value.as_bytes(), decoded.as_mut_slice().as_out())
+        .map_err(|_| crypto_error())?;
+    Ok(())
+}
+
+pub(crate) fn validate_ciphertext(value: &str, expected: &str, max: usize) -> Result<usize> {
+    let input = value.as_bytes();
+    if input.len() > SIMD_BASE64.encoded_length(max) {
+        return Err(ApiError::too_large());
+    }
+    let len = SIMD_BASE64
+        .decoded_length(input)
+        .map_err(|_| crypto_error())?;
+    if len > max {
+        return Err(ApiError::too_large());
+    }
+    if len < 65_552 || !(len - 16).is_multiple_of(65_536) {
+        return Err(crypto_error());
+    }
+    let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    // Align chunks to Base64 quanta. The strict decoder checks the final unused bits.
+    let mut scratch = [0; 12 * 1024];
+    for chunk in input.chunks(16 * 1024) {
+        let decoded = SIMD_BASE64
+            .decode(chunk, scratch.as_mut_slice().as_out())
+            .map_err(|_| crypto_error())?;
+        digest.update(decoded);
+    }
+    if hex_digest(digest.finish()) != expected {
+        return Err(crypto_error());
+    }
+    Ok(len)
+}
+
+impl<C: AsRef<str>> Snapshot<C> {
     pub fn validate(&self, owner: &str) -> Result<usize> {
-        if self.protocol_version != 1 || self.payload_schema_version != 1 {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "unsupported_protocol",
-            ));
-        }
-        if revision(&self.owner_github_id)? == 0 {
-            return Err(ApiError::invalid());
-        }
-        if self.owner_github_id != owner {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "owner_mismatch"));
-        }
-        for id in [&self.vault_id, &self.key_id, &self.operation_id] {
-            uuid(id)?;
-        }
-        let base = revision(&self.base_revision)?;
-        let next = base
-            .checked_add(1)
-            .ok_or_else(|| ApiError::conflict("revision_exhausted", &self.base_revision))?;
-        if revision(&self.revision)? != next {
-            return Err(ApiError::invalid());
-        }
+        validate_legacy_header(
+            (self.protocol_version, self.payload_schema_version),
+            owner,
+            &self.owner_github_id,
+            [&self.vault_id, &self.key_id, &self.operation_id],
+            &self.base_revision,
+            &self.revision,
+        )?;
         if self.crypto_profile != PROFILE
             || self.aead != "xchacha20poly1305-ietf"
             || self.codec != "json-pad64k-v1"
@@ -213,22 +294,13 @@ impl Snapshot {
         {
             return Err(crypto_error());
         }
-        decode(&self.kdf.salt, Some(16))?;
-        decode(&self.nonce, Some(24))?;
-        if self.ciphertext.len() > 22_369_643 {
-            return Err(ApiError::too_large());
-        }
-        let ciphertext = decode(&self.ciphertext, None)?;
-        if ciphertext.len() > MAX_CIPHERTEXT {
-            return Err(ApiError::too_large());
-        }
-        if ciphertext.len() < 65552
-            || (ciphertext.len() - 16) % 65536 != 0
-            || hash(&ciphertext) != self.ciphertext_sha256
-        {
-            return Err(crypto_error());
-        }
-        Ok(ciphertext.len())
+        validate_base64::<16>(&self.kdf.salt)?;
+        validate_base64::<24>(&self.nonce)?;
+        validate_ciphertext(
+            self.ciphertext.as_ref(),
+            &self.ciphertext_sha256,
+            MAX_CIPHERTEXT,
+        )
     }
 
     /// Canonical AAD for client interoperability fixtures; the service never decrypts.
@@ -256,5 +328,31 @@ impl Snapshot {
             self.codec
         ]))
         .expect("AAD serialization")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_base64_checks_final_bits_and_accepts_escaped_json() {
+        let bytes = vec![0; 65_552];
+        let canonical = URL_SAFE_NO_PAD.encode(&bytes);
+        assert_eq!(
+            validate_ciphertext(&canonical, &hash(&bytes), MAX_CIPHERTEXT).unwrap(),
+            bytes.len()
+        );
+        let noncanonical = format!("{}B", &canonical[..canonical.len() - 1]);
+        assert_eq!(
+            validate_ciphertext(&noncanonical, &hash(&bytes), MAX_CIPHERTEXT)
+                .unwrap_err()
+                .code,
+            "invalid_crypto_header"
+        );
+        let plain: WireCiphertext<'_> = serde_json::from_str("\"AA\"").unwrap();
+        let escaped: WireCiphertext<'_> = serde_json::from_str("\"\\u0041A\"").unwrap();
+        assert!(matches!(plain.0, Cow::Borrowed("AA")));
+        assert_eq!(escaped.as_ref(), plain.as_ref());
     }
 }

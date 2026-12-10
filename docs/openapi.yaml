@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: OpenLess Encrypted Cloud Sync API
   version: 1.0-draft.1
-  description: 保存端到端加密的 V1 快照和独立 Usage 快照。V1 见 http-api.md 和 encryption-protocol.md，Usage 见 service-usage.md。
+  description: 保存端到端加密快照。V1 见 http-api.md、encryption-protocol.md，Usage 见 service-usage.md，不透明 V2 见 opaque-v2.md。
 servers:
 - url: https://apic.openless.top:9443
   description: 指定账号联调入口。联调前核对运行提交和目标环境
@@ -1088,8 +1088,163 @@ paths:
           $ref: '#/components/responses/UsageErrorRateLimited'
         '503':
           $ref: '#/components/responses/UsageErrorUnavailable'
+  /v2/capabilities:
+    get:
+      operationId: getOpaqueCapabilities
+      summary: 发现 V2 二进制存储协议；不协商客户端加密套件
+      security: []
+      responses:
+        '200':
+          description: V2 传输与 blob 限制
+          headers: &opaque_no_store
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [protocolVersion, maxBlobBytes, maxBodyBytes]
+                properties:
+                  protocolVersion: {const: 2}
+                  maxBlobBytes: {const: 16777232}
+                  maxBodyBytes: {const: 16777333}
+        '429': {$ref: '#/components/responses/UsageErrorRateLimited'}
+        default: {$ref: '#/components/responses/OpaqueError'}
+  /v2/me/vault:
+    get:
+      operationId: getOpaqueVaultMetadata
+      summary: 返回 V2 或仍在使用的 V1 头；空账号以 V1 空头表示
+      parameters:
+      - name: If-None-Match
+        in: header
+        schema: {$ref: '#/components/schemas/StrongETag'}
+      responses:
+        '200':
+          description: 当前元数据；V1 ETag 可用来绑定显式升级
+          headers: &opaque_etag
+            Cache-Control:
+              schema: {type: string, const: no-store}
+            ETag:
+              schema: {$ref: '#/components/schemas/StrongETag'}
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - {$ref: '#/components/schemas/VaultMetadata'}
+                - {$ref: '#/components/schemas/OpaqueMetadata'}
+        '304':
+          description: 元信息未变，无正文
+          headers: *opaque_etag
+        '429': {$ref: '#/components/responses/UsageErrorRateLimited'}
+        default: {$ref: '#/components/responses/OpaqueError'}
+    delete:
+      operationId: deleteOpaqueVault
+      summary: 删除当前 V2 blob，保留 V2 墓碑与单调版本
+      parameters: &opaque_mutation
+      - &opaque_match
+        name: If-Match
+        in: header
+        required: true
+        schema: {$ref: '#/components/schemas/StrongETag'}
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: {$ref: '#/components/schemas/UuidV4'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [protocolVersion, baseRevision, operationId, expectedVaultId]
+              properties:
+                protocolVersion: {const: 2}
+                baseRevision: {$ref: '#/components/schemas/Revision'}
+                operationId: {$ref: '#/components/schemas/UuidV4'}
+                expectedVaultId: {$ref: '#/components/schemas/UuidV4'}
+      responses: &opaque_mutation_responses
+        '200':
+          description: 已提交回执，可能为原样重放
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+            Idempotency-Replayed:
+              schema: {type: string, enum: ['true', 'false']}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OpaqueReceipt'}
+        '400': {$ref: '#/components/responses/OpaqueError'}
+        '401': {$ref: '#/components/responses/OpaqueError'}
+        '403': {$ref: '#/components/responses/OpaqueError'}
+        '409': {$ref: '#/components/responses/OpaqueError'}
+        '412': {$ref: '#/components/responses/OpaqueError'}
+        '413': {$ref: '#/components/responses/OpaqueError'}
+        '415': {$ref: '#/components/responses/OpaqueError'}
+        '428': {$ref: '#/components/responses/OpaqueError'}
+        '429': {$ref: '#/components/responses/UsageErrorRateLimited'}
+        '503': {$ref: '#/components/responses/OpaqueError'}
+  /v2/me/vault/snapshot:
+    get:
+      operationId: downloadOpaqueSnapshot
+      summary: 下载 ETag 绑定的 V2 传输头和 opaque blob 原始字节
+      parameters:
+      - *opaque_match
+      responses:
+        '200':
+          description: 101 字节传输头和 1..16777232 字节 blob；见 opaque-v2.md
+          headers: *opaque_etag
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '400': {$ref: '#/components/responses/OpaqueError'}
+        '401': {$ref: '#/components/responses/OpaqueError'}
+        '404': {$ref: '#/components/responses/OpaqueError'}
+        '412': {$ref: '#/components/responses/OpaqueError'}
+        '428': {$ref: '#/components/responses/OpaqueError'}
+        '429': {$ref: '#/components/responses/UsageErrorRateLimited'}
+        default: {$ref: '#/components/responses/OpaqueError'}
+    put:
+      operationId: putOpaqueSnapshot
+      summary: 创建、CAS 替换、换钥或从 V1 与 Usage 原子升级
+      description: 详情见 opaque-v2.md。升级同时核对 V1 和旧 Usage 头，显式提高传输版本。
+      parameters: *opaque_mutation
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              description: 101 字节传输头和 1..16777232 字节不透明 blob；不接受 HTTP 压缩。
+      responses: *opaque_mutation_responses
+  /v2/me/operations/{operationId}:
+    get:
+      operationId: getOpaqueOperationReceipt
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/UuidV4'}
+      responses:
+        '200':
+          description: 当前账号在保留期内的原回执
+          headers: *opaque_no_store
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OpaqueReceipt'}
+        '404': {$ref: '#/components/responses/OpaqueError'}
+        '429': {$ref: '#/components/responses/UsageErrorRateLimited'}
+        default: {$ref: '#/components/responses/OpaqueError'}
 components:
   responses:
+    OpaqueError:
+      description: V2 结构化错误，含协议不匹配、身份、限额、幂等和版本冲突；见 opaque-v2.md。
+      headers: *opaque_no_store
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
     UsageErrorInvalid:
       description: invalid_request, invalid_crypto_header or unsupported_protocol as applicable
       headers:
@@ -1248,6 +1403,53 @@ components:
       scheme: bearer
       description: 本服务签发、账号限定、最长 15 分钟的同步访问令牌。
   schemas:
+    OpaqueMetadata:
+      type: object
+      additionalProperties: false
+      required: [protocolVersion, state, ownerGithubId, revision, vaultId, keyId, updatedAt, payloadSchemaVersion, ciphertextBytes, ciphertextSha256, lastOperationId]
+      properties:
+        protocolVersion: {const: 2}
+        state: {enum: [active, deleted]}
+        ownerGithubId: {$ref: '#/components/schemas/GithubId'}
+        revision: {$ref: '#/components/schemas/PositiveRevision'}
+        vaultId: {$ref: '#/components/schemas/UuidV4'}
+        keyId:
+          oneOf:
+          - {$ref: '#/components/schemas/UuidV4'}
+          - {type: 'null'}
+        updatedAt: {type: string, format: date-time}
+        payloadSchemaVersion: {type: 'null'}
+        ciphertextBytes: {type: integer, minimum: 0, maximum: 16777232}
+        ciphertextSha256:
+          oneOf:
+          - {$ref: '#/components/schemas/Sha256'}
+          - {type: 'null'}
+        lastOperationId: {$ref: '#/components/schemas/UuidV4'}
+      oneOf:
+      - properties:
+          state: {const: active}
+          keyId: {type: string}
+          ciphertextBytes: {minimum: 1}
+          ciphertextSha256: {type: string}
+      - properties:
+          state: {const: deleted}
+          keyId: {type: 'null'}
+          ciphertextBytes: {const: 0}
+          ciphertextSha256: {type: 'null'}
+    OpaqueReceipt:
+      oneOf:
+      - {$ref: '#/components/schemas/OperationReceipt'}
+      - type: object
+        additionalProperties: false
+        required: [operationId, status, kind, committedRevision, committedAt, vaultId, ciphertextSha256]
+        properties:
+          operationId: {$ref: '#/components/schemas/UuidV4'}
+          status: {const: committed}
+          kind: {const: upgrade}
+          committedRevision: {$ref: '#/components/schemas/PositiveRevision'}
+          committedAt: {type: string, format: date-time}
+          vaultId: {$ref: '#/components/schemas/UuidV4'}
+          ciphertextSha256: {$ref: '#/components/schemas/Sha256'}
     UuidV4:
       type: string
       format: uuid
@@ -1846,3 +2048,4 @@ x-contract-files:
 - encryption-protocol.md
 - client-integration.md
 - service-usage.md
+- opaque-v2.md
