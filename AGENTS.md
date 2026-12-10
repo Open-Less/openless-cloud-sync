@@ -2,11 +2,11 @@
 
 ## Scope
 
-This repository is an independent encrypted cloud-sync service. The requirements and public contract are the files linked from [docs/index.md](docs/index.md). The service uses Rust/Axum and SQLite; application integration belongs in `1-app/`. Passing local tests does not prove deployment, cross-platform acceptance, or an independent security review.
+This repository is an independent encrypted cloud-sync service built with Rust, Axum and SQLite. [docs/index.md](docs/index.md) links to the requirements and public contract. Client implementation belongs in the OpenLess application repository. Verify deployment, cross-platform client behavior and independent security review separately from local tests.
 
 ## Boundaries
 
-- The cloud service receives encrypted configuration snapshots only. Plaintext encryption passwords, derived keys, configuration, and service API keys must never enter server interfaces, logs, or operations tools.
+- The cloud service stores opaque encrypted V1 and Usage snapshots with the metadata required to operate the protocol. Plaintext encryption passwords, derived keys, configuration, Usage records and service API keys must never enter server interfaces, logs or operations tools.
 - GitHub is used only to establish account identity. Data isolation uses the numeric GitHub ID; never bind existing data by username.
 - Use reviewed cryptographic primitives. Do not invent algorithms, downgrade to plaintext, or promise that a system is impossible to break.
 - This service has a contract independent of the style-pack marketplace. Do not extend the legacy `/me/sync` endpoint into an API that sends plaintext API keys.
@@ -14,7 +14,7 @@ This repository is an independent encrypted cloud-sync service. The requirements
 
 ## Documentation maintenance
 
-Behavioral requirements are defined by `requirements.md`; fields and HTTP behavior by `http-api.md` and `openapi.yaml`; encrypted byte formats by `encryption-protocol.md`; application changes by `client-integration.md`. When changing a contract, also check error codes, examples, acceptance criteria, and relative links. Deployment information belongs in `docs/deployment.md`; verification evidence belongs in `docs/server-acceptance.md`.
+Use [requirements](docs/requirements.md) for product behavior, [HTTP API](docs/http-api.md) and [OpenAPI](docs/openapi.yaml) for wire behavior and fields, [encryption protocol](docs/encryption-protocol.md) for encrypted V1 bytes, [service Usage](docs/service-usage.md) for the sidecar and [client integration](docs/client-integration.md) for application guidance. When changing a contract, also check error codes, examples, acceptance criteria and relative links. Keep operational procedures in [deployment](docs/deployment.md) and acceptance criteria in [server acceptance](docs/server-acceptance.md).
 
 ## Development and verification
 

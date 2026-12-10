@@ -39,6 +39,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nginx
           python scripts/check_nginx.py
+      - if: runner.os == 'macOS'
+        run: |
+          brew list nginx >/dev/null 2>&1 || brew install nginx
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          cargo build --locked
+          openssl="$(brew --prefix openssl@3)/bin/openssl"
+          python scripts/check_nginx.py --binary target/debug/openless-cloud-sync --openssl "$openssl" --tls-mode hybrid
+          python scripts/check_nginx.py --binary target/debug/openless-cloud-sync --openssl "$openssl" --tls-mode hybrid-required
       - if: runner.os == 'Linux'
         run: |
           cargo install cargo-audit --locked --version 0.22.2
@@ -65,5 +73,5 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
-          toolchain: '1.88.0'
+          toolchain: '1.89.0'
       - run: cargo check --locked --lib --bin openless-cloud-sync

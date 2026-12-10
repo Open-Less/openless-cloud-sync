@@ -79,7 +79,7 @@ def main() -> None:
                             "vaultId": snapshot["vaultId"], "keyId": snapshot["keyId"], "updatedAt": "2026-09-23T00:00:00Z",
                             "payloadSchemaVersion": 1, "ciphertextBytes": 65552, "ciphertextSha256": snapshot["ciphertextSha256"],
                             "lastOperationId": "fcad3073-29cc-4dbe-a764-e9de3f5daa7a"}
-                db.execute("INSERT INTO vaults VALUES(?,?,?)", ("12345", json.dumps(metadata), json.dumps(snapshot).encode()))
+                db.execute("INSERT INTO vaults(owner,metadata,snapshot) VALUES(?,?,?)", ("12345", json.dumps(metadata), json.dumps(snapshot).encode()))
             status, headers, _ = request("/v1/me/vault")
             assert status == 200
             upload_headers = {"If-Match": headers["ETag"], "Idempotency-Key": snapshot["operationId"]}

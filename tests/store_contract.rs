@@ -273,7 +273,7 @@ async fn rolling_rate_limit_and_retention_survive_restart() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute(
         "UPDATE operations SET committed_at=?1",
-        [chrono::Utc::now().timestamp() - 604801],
+        [time::OffsetDateTime::now_utc().unix_timestamp() - 604801],
     )
     .unwrap();
     assert_eq!(
@@ -292,4 +292,167 @@ async fn rolling_rate_limit_and_retention_survive_restart() {
         0
     );
     assert_eq!(store.metadata("11".into()).await.unwrap().revision, "1");
+}
+
+#[tokio::test]
+async fn v1_upgrade_is_atomic_and_keeps_live_snapshot_and_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v1.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../migrations/001_initial.sql"))
+        .unwrap();
+    let old_body = sample("11");
+    let upload: Snapshot = serde_json::from_slice(&old_body).unwrap();
+    let metadata = Metadata {
+        protocol_version: 1,
+        state: "active".into(),
+        owner_github_id: "11".into(),
+        revision: "1".into(),
+        vault_id: Some(upload.vault_id.clone()),
+        key_id: Some(upload.key_id.clone()),
+        updated_at: Some("2026-09-23T00:00:00Z".into()),
+        payload_schema_version: Some(1),
+        ciphertext_bytes: 65_552,
+        ciphertext_sha256: Some(upload.ciphertext_sha256.clone()),
+        last_operation_id: Some(upload.operation_id.clone()),
+    };
+    db.execute(
+        "INSERT INTO vaults VALUES('11',?1,?2)",
+        rusqlite::params![serde_json::to_string(&metadata).unwrap(), old_body],
+    )
+    .unwrap();
+    let receipt = json!({"operationId":upload.operation_id,"status":"committed","kind":"create","committedRevision":"1","committedAt":"2026-09-23T00:00:00Z","vaultId":upload.vault_id,"ciphertextSha256":upload.ciphertext_sha256});
+    db.execute(
+        "INSERT INTO operations VALUES('11',?1,'fixture',?2,?3)",
+        rusqlite::params![
+            upload.operation_id,
+            receipt.to_string(),
+            time::OffsetDateTime::now_utc().unix_timestamp()
+        ],
+    )
+    .unwrap();
+    db.execute_batch("CREATE INDEX service_usage_operations_expiry ON operations(owner);")
+        .unwrap();
+    assert!(Store::open(&path).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('service_usage','service_usage_operations')", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    db.execute_batch("DROP INDEX service_usage_operations_expiry;")
+        .unwrap();
+    let migrated = Store::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        migrated
+            .download("11".into(), metadata.etag())
+            .await
+            .unwrap(),
+        old_body
+    );
+    let after = migrated
+        .operation("11".into(), upload.operation_id)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(after).unwrap(), receipt);
+}
+
+#[tokio::test]
+async fn schema_v3_migrates_usage_and_lazily_caches_salt_without_rewriting_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v2.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../migrations/001_initial.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../migrations/002_service_usage.sql"))
+        .unwrap();
+    let mut body: Value = serde_json::from_slice(&sample("11")).unwrap();
+    let original: Snapshot = serde_json::from_value(body.clone()).unwrap();
+    let original_nonce = original.nonce;
+    let meta = Metadata {
+        state: "active".into(),
+        revision: "1".into(),
+        vault_id: Some(original.vault_id),
+        key_id: Some(original.key_id),
+        updated_at: Some("2026-09-23T00:00:00Z".into()),
+        payload_schema_version: Some(1),
+        ciphertext_bytes: 65_552,
+        ciphertext_sha256: Some(original.ciphertext_sha256),
+        last_operation_id: Some(original.operation_id),
+        ..Metadata::empty("11")
+    };
+    let old = serde_json::to_vec(&body).unwrap();
+    db.execute(
+        "INSERT INTO vaults VALUES ('11', ?1, ?2)",
+        rusqlite::params![serde_json::to_string(&meta).unwrap(), old],
+    )
+    .unwrap();
+    let usage_fixture: Value =
+        serde_json::from_str(include_str!("vectors/service-usage-v1.json")).unwrap();
+    let usage = serde_json::to_vec(&usage_fixture["snapshot"]).unwrap();
+    db.execute(
+        "INSERT INTO service_usage VALUES ('11', '{\"ownerGithubId\":\"11\"}', ?1)",
+        [&usage],
+    )
+    .unwrap();
+    db.execute_batch("CREATE INDEX pq_operations_expiry ON operations(owner);")
+        .unwrap();
+    assert!(Store::open(&path).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(db.prepare("SELECT epoch_salt FROM vaults").is_err());
+    assert!(db.prepare("SELECT owner FROM pq_vaults").is_err());
+    db.execute_batch("DROP INDEX pq_operations_expiry;")
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.download("11".into(), meta.etag()).await.unwrap(), old);
+    assert_eq!(
+        db.query_row("SELECT snapshot FROM service_usage", [], |r| r
+            .get::<_, Vec<u8>>(0))
+            .unwrap(),
+        usage
+    );
+
+    body["baseRevision"] = "1".into();
+    body["revision"] = "2".into();
+    body["kind"] = "snapshot".into();
+    body["nonce"] = URL_SAFE_NO_PAD.encode([8; 24]).into();
+    assert_ne!(body["nonce"], original_nonce);
+    let id = uuid::Uuid::new_v4().to_string();
+    body["operationId"] = id.clone().into();
+    let unescaped = body["ciphertext"].as_str().unwrap();
+    let escaped = format!("\\u{:04x}{}", unescaped.as_bytes()[0], &unescaped[1..]);
+    let wire = serde_json::to_string(&body)
+        .unwrap()
+        .replace(unescaped, &escaped)
+        .into_bytes();
+    let request = Mutation::new(
+        "11".into(),
+        "PUT",
+        "/v1/me/vault/snapshot",
+        Some(meta.etag()),
+        id,
+        wire.clone(),
+    );
+    assert!(!store.mutate(request.clone()).await.unwrap().1);
+    assert!(store.mutate(request).await.unwrap().1);
+    let current = store.metadata("11".into()).await.unwrap();
+    assert_eq!(
+        store.download("11".into(), current.etag()).await.unwrap(),
+        wire
+    );
+    assert_eq!(
+        db.query_row("SELECT epoch_salt FROM vaults", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        body["kdf"]["salt"].as_str().unwrap()
+    );
 }

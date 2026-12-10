@@ -14,6 +14,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from check_tls_groups import verify as verify_tls_groups
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -26,6 +28,9 @@ def free_port():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nginx", default="nginx")
+    parser.add_argument("--tls-mode", choices=["legacy", "hybrid", "hybrid-required"], default="legacy")
+    parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/openless-cloud-sync")
     args = parser.parse_args()
     help_result = subprocess.run([args.nginx, "-h"], capture_output=True, text=True, check=True)
     nginx_command = [args.nginx]
@@ -46,11 +51,12 @@ def main():
         (source / "REVISION").write_text("0" * 40 + "\n")
         (source / "source.tar.gz").write_bytes(b"test-only-source-archive")
         cert, key = directory / "cert.pem", directory / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        subprocess.run([args.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
                         "-keyout", str(key), "-out", str(cert)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         config = subprocess.check_output(["python3", str(ROOT / "scripts/render_nginx.py"), "sync.localhost", str(cert), str(key),
-                                          "--https-port", str(tls_port), "--upstream-port", str(api_port)], text=True)
+                                          "--https-port", str(tls_port), "--upstream-port", str(api_port),
+                                          "--tls-mode", args.tls_mode], text=True)
         config = config.replace(f"listen {tls_port} ssl;", f"listen 127.0.0.1:{tls_port} ssl;").replace(f"listen [::]:{tls_port} ssl;", "")
         config = config.replace("/var/log/nginx/openless-cloud-sync-error.log", str(directory / "error.log"))
         config = config.replace("/opt/openless-cloud-sync/current", str(source))
@@ -62,10 +68,35 @@ def main():
                        "SYNC_GITHUB_CLIENT_ID": "synthetic_test_app", "SYNC_GITHUB_CLIENT_SECRET": "synthetic-test-only-client-secret",
                        "SYNC_ALLOW_LOCAL_HTTP": "false", "SYNC_ACCESS_MODE": "restricted", "SYNC_ALLOWED_GITHUB_IDS": "12345"}
         log = (directory / "output.log").open("wb")
-        api = subprocess.Popen([str(ROOT / "target/release/openless-cloud-sync")], env=environment, stdout=log, stderr=log)
+        api = subprocess.Popen([str(args.binary)], env=environment, stdout=log, stderr=log)
         nginx = subprocess.Popen(nginx_command + ["-p", str(directory) + "/", "-c", str(path)], stdout=log, stderr=log)
         context = ssl.create_default_context(cafile=str(cert))
         try:
+            if args.tls_mode == "hybrid-required":
+                # Python's ssl may be linked to a legacy TLS implementation.
+                for _ in range(100):
+                    try:
+                        with socket.create_connection(("127.0.0.1", tls_port), timeout=1):
+                            break
+                    except OSError:
+                        if nginx.poll() is not None:
+                            raise RuntimeError("nginx exited")
+                        time.sleep(0.05)
+                verify_tls_groups("localhost", tls_port, args.tls_mode, cert, args.openssl)
+                request = b"GET /v2/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                for _ in range(100):
+                    response = subprocess.run([args.openssl, "s_client", "-quiet", "-tls1_3",
+                                               "-connect", f"127.0.0.1:{tls_port}", "-servername", "localhost",
+                                               "-verify_hostname", "localhost", "-verify_return_error", "-CAfile", str(cert)],
+                                              input=request, capture_output=True, timeout=10)
+                    if response.returncode == 0 and b"200 OK" in response.stdout:
+                        assert b'"protocolVersion":2' in response.stdout
+                        print("PASS: strict hybrid TLS forwards real V2 HTTPS requests")
+                        return
+                    if api.poll() is not None:
+                        raise RuntimeError("test service exited")
+                    time.sleep(0.05)
+                raise RuntimeError("strict HTTPS proxy check failed")
             for _ in range(100):
                 try:
                     with urllib.request.urlopen(f"https://localhost:{tls_port}/v1/capabilities", context=context, timeout=2) as response:
@@ -79,6 +110,8 @@ def main():
                     time.sleep(0.05)
             else:
                 raise RuntimeError("HTTPS startup timed out")
+            if args.tls_mode == "hybrid":
+                verify_tls_groups("localhost", tls_port, args.tls_mode, cert, args.openssl)
             for path, expected in [("/", b"/source.tar.gz"), ("/license", b"GNU AFFERO GENERAL PUBLIC LICENSE"),
                                    ("/revision", b"0" * 40), ("/source.tar.gz", b"test-only-source-archive"),
                                    ("/third-party-notices", b"AGPL-3.0-only")]:
