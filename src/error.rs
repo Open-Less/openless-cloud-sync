@@ -55,6 +55,7 @@ impl ApiError {
         let mut error = json!({"code": self.code, "message": match self.code {
             "revision_conflict" => "Cloud snapshot changed.",
             "unauthenticated" | "session_expired" => "Authentication required.",
+            "revision_not_found" => "Requested revision is not available.",
             "service_unavailable" => "Service temporarily unavailable.",
             "payload_too_large" => "Payload exceeds protocol limits.",
             "rate_limited" => "Request limit reached.",

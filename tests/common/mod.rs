@@ -8,16 +8,25 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::BodyExt;
 use openless_cloud_sync::{
-    auth::{Account, IdentityVerifier, VerifyFuture},
-    config::Config,
+    auth::{Account, IdentityVerifier, StaticTokenVerifier, VerifyFuture},
+    config::{AuthConfig, AuthMode, Config},
     error::ApiError,
-    protocol::{Snapshot, hash},
+    protocol::{
+        AEAD, CODEC, ED25519_SIGNATURE_BYTES, KEM_CIPHERTEXT_BYTES, MIN_CIPHERTEXT,
+        ML_DSA_SIGNATURE_BYTES, PAYLOAD_SCHEMA_VERSION, PROFILE, PROTOCOL_VERSION, hash,
+    },
     server::{AppState, router},
-    store::Store,
+    store::{SNAPSHOT_PATH, Store},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::Arc};
 use tower::ServiceExt;
+use zeroize::Zeroizing;
+
+pub const TEST_STATIC_TOKEN: &str = "synthetic-self-hosted-bearer-token-at-least-32-bytes";
+pub const TEST_SELF_HOSTED_USER_ID: &str = "777";
+pub const TEST_SELF_HOSTED_LOGIN: &str = "self-hosted-owner";
 
 struct FakeGithub;
 impl IdentityVerifier for FakeGithub {
@@ -37,27 +46,32 @@ impl IdentityVerifier for FakeGithub {
         })
     }
 }
+
 pub struct Fixture {
     pub app: Router,
     pub store: Store,
     pub dir: tempfile::TempDir,
 }
+
 impl Fixture {
     pub fn new() -> Self {
         Self::https(false)
     }
+
     pub fn https(require_https_proxy: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sync.db");
-        let store = Store::open(&path).unwrap();
+        let path = dir.path().join("sync-v2.db");
+        let store = Store::open(&path, AuthMode::Github).unwrap();
         let config = Config {
             bind: "127.0.0.1:0".parse().unwrap(),
             database: path,
-            github_client_id: "test-app".into(),
-            github_client_secret: "fixture-secret-not-a-real-credential".to_owned().into(),
+            auth: AuthConfig::Github {
+                client_id: "test-app".into(),
+                client_secret: "fixture-secret-not-a-real-credential".to_owned().into(),
+                allowed_github_ids: HashSet::from(["11".into(), "22".into()]),
+                public_access: false,
+            },
             allowed_origins: HashSet::from(["https://allowed.example".into()]),
-            allowed_github_ids: HashSet::from(["11".into(), "22".into()]),
-            public_access: false,
             require_https_proxy,
         };
         let app = router(Arc::new(AppState::new(
@@ -67,6 +81,38 @@ impl Fixture {
         )));
         Self { app, store, dir }
     }
+
+    pub fn token_mode(require_https_proxy: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync-v2-token.db");
+        let store = Store::open(&path, AuthMode::Token).unwrap();
+        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(
+            TEST_STATIC_TOKEN.as_bytes(),
+        )));
+        let config = Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            database: path,
+            auth: AuthConfig::Token {
+                token_sha256: digest.clone(),
+                user_id: TEST_SELF_HOSTED_USER_ID.into(),
+                login: TEST_SELF_HOSTED_LOGIN.into(),
+            },
+            allowed_origins: HashSet::from(["https://allowed.example".into()]),
+            require_https_proxy,
+        };
+        let verifier = StaticTokenVerifier::new(
+            digest,
+            TEST_SELF_HOSTED_USER_ID.into(),
+            TEST_SELF_HOSTED_LOGIN.into(),
+        );
+        let app = router(Arc::new(AppState::new(
+            config,
+            store.clone(),
+            Arc::new(verifier),
+        )));
+        Self { app, store, dir }
+    }
+
     pub async fn request(
         &self,
         method: &str,
@@ -115,21 +161,32 @@ impl Fixture {
             json,
         }
     }
+
     pub async fn login(&self, github_token: &str) -> String {
         let reply = self
-            .request("POST", "/v1/auth/github", Some(github_token), &[], vec![])
+            .request("POST", "/v2/auth/github", Some(github_token), &[], vec![])
             .await;
         assert_eq!(reply.status, 200);
         reply.json["accessToken"].as_str().unwrap().into()
     }
+
+    pub async fn login_token(&self, static_token: &str) -> String {
+        let reply = self
+            .request("POST", "/v2/auth/token", Some(static_token), &[], vec![])
+            .await;
+        assert_eq!(reply.status, 200);
+        reply.json["accessToken"].as_str().unwrap().into()
+    }
+
     pub async fn meta(&self, token: &str) -> Reply {
-        self.request("GET", "/v1/me/vault", Some(token), &[], vec![])
+        self.request("GET", "/v2/me/vault", Some(token), &[], vec![])
             .await
     }
+
     pub async fn put(&self, token: &str, tag: &str, value: &Value) -> Reply {
         self.request(
             "PUT",
-            "/v1/me/vault/snapshot",
+            SNAPSHOT_PATH,
             Some(token),
             &[
                 ("if-match", tag),
@@ -141,32 +198,59 @@ impl Fixture {
         .await
     }
 }
+
 pub struct Reply {
     pub status: u16,
     pub headers: axum::http::HeaderMap,
     pub body: Vec<u8>,
     pub json: Value,
 }
+
 impl Reply {
     pub fn tag(&self) -> &str {
         self.headers["etag"].to_str().unwrap()
     }
+
     pub fn code(&self) -> &str {
         self.json["error"]["code"].as_str().unwrap()
     }
 }
+
 pub fn sample(owner: &str) -> Value {
-    let ciphertext = vec![42; 65552];
-    json!({"protocolVersion":1,"payloadSchemaVersion":1,"ownerGithubId":owner,
-        "vaultId":uuid::Uuid::new_v4().to_string(),"keyId":uuid::Uuid::new_v4().to_string(),
-        "baseRevision":"0","revision":"1","operationId":uuid::Uuid::new_v4().to_string(),"kind":"create",
-        "cryptoProfile":"argon2id-xchacha20poly1305-v1",
-        "kdf":{"name":"argon2id","version":19,"memoryKiB":65536,"iterations":3,"parallelism":4,"salt":URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes())},
-        "aead":"xchacha20poly1305-ietf","codec":"json-pad64k-v1","nonce":URL_SAFE_NO_PAD.encode([2;24]),
-        "ciphertextSha256":hash(&ciphertext),"ciphertext":URL_SAFE_NO_PAD.encode(ciphertext)})
+    let ciphertext = vec![42u8; MIN_CIPHERTEXT];
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "payloadSchemaVersion": PAYLOAD_SCHEMA_VERSION,
+        "ownerGithubId": owner,
+        "vaultId": uuid::Uuid::new_v4().to_string(),
+        "keyId": uuid::Uuid::new_v4().to_string(),
+        "baseRevision": "0",
+        "revision": "1",
+        "operationId": uuid::Uuid::new_v4().to_string(),
+        "kind": "create",
+        "cryptoProfile": PROFILE,
+        "kdf": {
+            "name": "argon2id",
+            "version": 19,
+            "memoryKiB": 65536,
+            "iterations": 3,
+            "parallelism": 4,
+            "salt": URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes())
+        },
+        "aead": AEAD,
+        "codec": CODEC,
+        "nonce": URL_SAFE_NO_PAD.encode([2u8; 24]),
+        "kemCiphertext": URL_SAFE_NO_PAD.encode(vec![7u8; KEM_CIPHERTEXT_BYTES]),
+        "mlDsaSignature": URL_SAFE_NO_PAD.encode(vec![8u8; ML_DSA_SIGNATURE_BYTES]),
+        "ed25519Signature": URL_SAFE_NO_PAD.encode(vec![9u8; ED25519_SIGNATURE_BYTES]),
+        "ciphertextSha256": hash(&ciphertext),
+        "ciphertext": URL_SAFE_NO_PAD.encode(ciphertext)
+    })
 }
-pub fn next(previous: &Value, nonce: u8, kind: &str) -> Value {
+
+pub fn next_full(previous: &Value, nonce: u8, kind: &str) -> Value {
     let mut value = previous.clone();
+    value.as_object_mut().unwrap().remove("parentSha256");
     value["baseRevision"] = previous["revision"].clone();
     value["revision"] = (previous["revision"]
         .as_str()
@@ -179,8 +263,14 @@ pub fn next(previous: &Value, nonce: u8, kind: &str) -> Value {
     value["kind"] = kind.into();
     value["operationId"] = uuid::Uuid::new_v4().to_string().into();
     value["nonce"] = URL_SAFE_NO_PAD.encode([nonce; 24]).into();
+    let ciphertext = vec![nonce.wrapping_add(10); MIN_CIPHERTEXT];
+    value["ciphertextSha256"] = hash(&ciphertext).into();
+    value["ciphertext"] = URL_SAFE_NO_PAD.encode(ciphertext).into();
     value
 }
-pub fn typed(value: &Value) -> Snapshot {
-    serde_json::from_value(value.clone()).unwrap()
+
+pub fn next_delta(previous: &Value, nonce: u8) -> Value {
+    let mut value = next_full(previous, nonce, "snapshot");
+    value["parentSha256"] = previous["ciphertextSha256"].clone();
+    value
 }

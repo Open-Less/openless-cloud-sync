@@ -1,35 +1,34 @@
-# 云同步 HTTP API v1
+# 云同步 HTTP API v2
 
-状态：服务端 `0.1.0` 已上线指定账号联调环境，真实账号与完整客户端验收待完成；当前地址见 [连接信息](connection.md)。合同版本 `1.0-draft.1`；字段定义以 [openapi.yaml](openapi.yaml) 为机器来源，加密字节格式以 [加密协议](encryption-protocol.md) 为准。
+状态：服务端 V2 合同已实现，已删除全部 `/v1/*` 运行路径（返回 `404 invalid_request`）。字段定义以 [openapi.yaml](openapi.yaml) 为机器来源，信封字段与加密边界见 [加密协议](encryption-protocol.md)。
 
-示例基地址为保留域名 `https://sync.openless.example`，**不是已部署地址**。正式域名与 GitHub OAuth client ID 必须在接入前配置、核验；不沿用旧服务 `https://apic.openless.top:9443/me/sync` 的明文合同。
+示例基地址为保留域名 `https://sync.openless.example`，**不是已部署地址**。
 
 ## 1. 通用约束
 
-- 正式环境只接受 HTTPS。客户端不跟随重定向，尤其不能把 Authorization 转发到其他地址。
-- JSON 使用 UTF-8、camelCase，拒绝重复 key、未知顶层字段和非法类型。错误也返回 JSON；`204`、`304` 没有响应体。
-- 所有私有响应带 `Cache-Control: no-store`；日志不得记录 Authorization、请求/响应密文全文或解密信息。
-- 账号只能从经验证的令牌取得。路径和 query 不接受用户指定的账号；请求中的 `ownerGithubId` 只用于和认证身份核对及 AAD 绑定，不决定数据归属。
-- revision 是规范十进制字符串，范围为 `0..18446744073709551615`；客户端用整数/BigInt 处理。不是时间戳，不依赖设备时钟。
+- 正式环境只接受 HTTPS。客户端不跟随重定向，不把 Authorization 转发到其他地址。
+- JSON 使用 UTF-8、camelCase，拒绝重复 key、未知顶层/嵌套字段和非法类型；可选 `parentSha256` 在全量检查点时必须省略，不允许传 `null`。错误也返回 JSON；`204`、`304` 没有响应体。
+- 所有私有响应带 `Cache-Control: no-store`；日志不得记录 URI、IP、Authorization、静态令牌/摘要、请求/响应密文全文或解密信息。
+- 账号只能从经验证的令牌取得。路径和 query 不接受用户指定的账号；请求中的 `ownerGithubId` 只用于与认证身份核对，不决定数据归属。
+- revision 是规范十进制字符串，范围为 `0..18446744073709551615`（无前导 `0`）；客户端用整数/BigInt 处理。
 - `ETag` 是强实体标签，客户端按原样保存并发送，不能去掉引号、自行拼接或解释内部结构。
-- JSON 体最大 24 MiB，decoded ciphertext 最大 16,777,232 字节。普通控制接口体最大 8 KiB；限额在读取完整请求前和解析后分别检查。
+- HTTP 请求体最大 24 MiB（`25,165,824` 字节），控制接口体最大 8 KiB（`8,192` 字节）。全量密文解码最大 `16,777,232` 字节（16 MiB + 16 标签）；增量密文解码最大 `524,304` 字节（512 KiB + 16 标签）。
 - 默认单次连接超时 10 秒、请求总时限 60 秒；网络请求取消不等于服务器没有提交。
-- 认证交换每 IP 每分钟 20 次；私有读取每账号每分钟 120 次；写/删每账号每分钟 30 次。超额返回 `429` 和 `Retry-After`。可进一步收紧滥用限制，不能放宽协议体积上限。
+- 限速（持久化滑动 60 秒窗口）：公共能力每 IP 120 次；认证交换每 IP 20 次；无效认证每 IP 120 次；私有读取（含 `GET /v2/me/vault/revisions/{revision}`）每账号 120 次；写/删每账号 30 次。超额返回 `429` 和 `Retry-After`。
 - 原生客户端使用 Bearer，不使用浏览器 Cookie 作为认证。浏览器 Origin 仅接受明确白名单；CORS 不能替代账号认证。
 
-## 2. 身份流程
+## 2. 身份模式与会话交换
 
-### GitHub 登录与云同步令牌是两层
+服务器通过启动配置 `SYNC_AUTH_MODE` 在两种互斥模式中二选一，数据库在首次初始化时永久绑定该模式：
 
-客户端复用现有 OpenLess OAuth App 和已保存的 GitHub 登录态；已登录时直接进行同步会话交换，不再次发起 GitHub 授权。未登录时才通过统一 GitHub device flow 登录，仅申请用户身份所需的最小 scope。device code、GitHub access/refresh token 全程留在原生认证层；React 只获得用户码、验证地址、期限和登录状态。遵守 GitHub 返回的 interval、slow_down 和授权过期行为。这是短期登录协议，不是周期同步。[GitHub device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
+- `github`（默认）：启用 `POST /v2/auth/github`，关闭 `POST /v2/auth/token`（返回 `404`）。`GET /v2/capabilities` 返回 `authMode: "github"` 与配置的 `githubClientId`。复用 OpenLess GitHub OAuth App，经 `POST https://api.github.com/applications/{client_id}/token`（`x-github-api-version: 2026-03-10`）核验，支持 `SYNC_ACCESS_MODE=restricted|public` 与 `SYNC_ALLOWED_GITHUB_IDS`。
+- `token`（自托管单账户模式）：启用 `POST /v2/auth/token`，关闭 `POST /v2/auth/github`（返回 `404`）。`GET /v2/capabilities` 返回 `authMode: "token"` 与 `githubClientId: "self-hosted"`。请求必须携带空 body 和 `Authorization: Bearer <static-token>`；静态令牌至少 32 字节高熵随机值，服务器仅保存 SHA-256 摘要（`SYNC_SELF_HOSTED_TOKEN_SHA256`）并做常量时间比较，不记录原始令牌或摘要。
 
-`POST /v1/auth/github` 的 Bearer 是 GitHub OAuth access token。服务器必须使用配置的 OAuth 应用身份向 GitHub 核验令牌所属应用和有效性，并采用核验结果中的 numeric user ID；不能接受用户名自报、开发身份头或任意其他 OAuth 应用的令牌。GitHub 核验端点为 `POST https://api.github.com/applications/{client_id}/token`，服务端 client secret 不能进入客户端或开源仓库。上游 API 版本固定为当前已核验的 `2026-03-10`，变更须通过合同验证。[GitHub Check a token](https://docs.github.com/en/rest/apps/oauth-applications#check-a-token)
-
-核验成功后只返回一个本服务的短期令牌：
+两种模式签发完全相同的短期会话结构（有效期 900 秒）：
 
 ```json
 {
-  "protocolVersion": 1,
+  "protocolVersion": 2,
   "accessToken": "OPAQUE_SYNC_TOKEN",
   "tokenType": "Bearer",
   "expiresIn": 900,
@@ -37,116 +36,86 @@
 }
 ```
 
-上例令牌是展示占位符，不是可用凭据。同步令牌只授权当前账号的云同步接口，最长 15 分钟，不授权风格市场或 GitHub API。服务端不持久化收到的 GitHub 用户令牌，不把它放入本服务令牌或日志。后续只在实际同步触发时按需重新交换；v1 不提供后台定时刷新或长期同步 refresh token。
+在 `token` 模式下，`account.githubId` 为管理员预配置的稳定正整数十进制字符串（`SYNC_SELF_HOSTED_USER_ID`），`account.login` 为预配置标识（默认 `"self-hosted"`）。不同 `authMode` 之间不得互换令牌或共用同一数据库。
 
-`DELETE /v1/auth/session` 立即使当前同步令牌失效，返回 `204`。重复注销已失效令牌返回 `401`，客户端按已退出处理。客户端还必须清理本机同步登录态和记住的解密密钥；GitHub 应用授权本身可由用户在 GitHub 撤销。由于本服务令牌最长 15 分钟，上游撤销到已签发令牌失效存在这个上界，不能宣称瞬时全网撤销。
+`DELETE /v2/auth/session` 立即使当前同步令牌失效，返回 `204`（不撤销自托管静态令牌本身）。重复注销返回 `401`。
 
 ## 3. 接口总表
 
 | 方法与路径 | 认证 | 输入 | 成功结果 |
 | --- | --- | --- | --- |
-| `GET /v1/capabilities` | 无 | 无 | `200 Capabilities` |
-| `POST /v1/auth/github` | GitHub Bearer | 无 JSON 体 | `200 AuthSession` |
-| `DELETE /v1/auth/session` | Sync Bearer | 无 | `204` |
-| `GET /v1/me/vault` | Sync Bearer | 可选 If-None-Match | `200 VaultMetadata` 或 `304` |
-| `GET /v1/me/vault/snapshot` | Sync Bearer | 必需 If-Match | `200 SnapshotUpload`，仅返回该元信息版本的密文 |
-| `PUT /v1/me/vault/snapshot` | Sync Bearer | If-Match、Idempotency-Key、SnapshotUpload | `200 OperationReceipt` |
-| `DELETE /v1/me/vault` | Sync Bearer | If-Match、Idempotency-Key、DeleteVaultRequest | `200 OperationReceipt` |
-| `GET /v1/me/operations/{operationId}` | Sync Bearer | UUIDv4 操作 ID | `200` 已提交回执、`202` 处理中或 `404` 未找到 |
+| `GET /v2/capabilities` | 无 | 无 | `200 Capabilities`（含 `authMode`） |
+| `POST /v2/auth/github` | GitHub Bearer（仅 `github` 模式） | 无 JSON 体 | `200 AuthSession` |
+| `POST /v2/auth/token` | Static Bearer（仅 `token` 模式） | 无 JSON 体 | `200 AuthSession` |
+| `DELETE /v2/auth/session` | Sync Bearer | 无 | `204` |
+| `GET /v2/me/vault` | Sync Bearer | 可选 `If-None-Match` | `200 VaultMetadata` 或 `304` |
+| `GET /v2/me/vault/snapshot` | Sync Bearer | 必需 `If-Match` | `200 SnapshotUpload`（最新快照 JSON 与 ETag） |
+| `GET /v2/me/vault/revisions/{revision}` | Sync Bearer | 必需 `If-Match`（最新元信息 ETag） | `200 SnapshotUpload`（保留链原快照 JSON 与同一最新 ETag） |
+| `PUT /v2/me/vault/snapshot` | Sync Bearer | `If-Match`、`Idempotency-Key`、`SnapshotUpload` | `200 OperationReceipt` |
+| `DELETE /v2/me/vault` | Sync Bearer | `If-Match`、`Idempotency-Key`、`DeleteVaultRequest` | `200 OperationReceipt` |
+| `GET /v2/me/operations/{operationId}` | Sync Bearer | UUIDv4 操作 ID | `200` 已提交回执或 `404`（OpenAPI 预留 `202`） |
 
-没有上传明文配置、下载明文密钥、按用户名找备份、服务端解密、找回加密密码或强制覆盖版本的接口。
+所有 `/v1/*` 路径已删除并统一返回 `404 invalid_request`。
 
-## 4. 能力与元信息
+## 4. 能力、元信息与保留链读取
 
-`Capabilities` 包含协议版本、固定 cryptoProfile、GitHub client ID、协议体积上限、幂等记录保留秒数和灾备最长保留天数。客户端不能因为远端宣称支持弱配置而降级自身最低安全要求。没有此接口或返回不支持的版本时，显示服务不可用/需要升级，不当成空库。
+`Capabilities` 在原字段外必加 `authMode`（`"github"` 或 `"token"`），`protocolVersion=2`，`cryptoProfile="openless-hybrid-v2"`。
 
-`GET /v1/me/vault` **无论是否已有备份都返回 200**，三个状态：
+`GET /v2/me/vault` 始终返回 `200` 与 `ETag`（命中 `If-None-Match` 时返回 `304`），`protocolVersion=2`，`state` 为 `empty` / `active` / `deleted`。
 
-| state | revision | 其他字段 |
+`GET /v2/me/vault/snapshot` 必须携带刚读取的强 `ETag`：匹配且 `active` 返回最新版本的完整原始信封 JSON；版本变化返回 `412 revision_conflict`；`empty`/`deleted` 返回 `404 vault_empty` / `vault_deleted`。
+
+`GET /v2/me/vault/revisions/{revision}` 用于客户端回取当前保留链中的检查点或增量父记录：
+
+- `{revision}` 必须是规范正十进制 uint64 字符串（无前导 `0`，`>= 1`），否则返回 `400 invalid_request`。
+- 必须携带 `If-Match`，且严格匹配当前最新元信息的强 `ETag`（缺失 `428`，不匹配 `412 revision_conflict`）。
+- 仅查询当前认证账号的保留链；响应头 `ETag` 与同一最新元信息 `ETag` 相同，响应体为该版本提交时的原始快照 JSON。
+- 库为 `empty`/`deleted` 时分别返回 `404 vault_empty`/`vault_deleted`；目标版本越界或已被全量检查点/改密码/删除回收时返回 `404 revision_not_found`。
+- 计入账号 `read` 限速桶（120 次/分钟），保证拉取完整 8 层链（1 全量 + 7 增量）有充足余量。
+
+## 5. 上传、增量链与原子前置条件
+
+`SnapshotUpload` 在 V1 字段基础上必增 3 个无填充规范 URL-safe base64 字符串字段，并增加 1 个可选字段：
+
+- `kemCiphertext`：X-Wing 密文，解码 1,120 字节（base64url 长 1,494）。
+- `mlDsaSignature`：ML-DSA-65 签名，解码 3,309 字节（base64url 长 4,412）。
+- `ed25519Signature`：Ed25519 签名，解码 64 字节（base64url 长 86）。
+- `parentSha256`（可选，全量时省略，不得传 `null`）：小写 64 位十六进制 SHA-256。
+
+| 模式 | 触发条件 | 约束 |
 | --- | --- | --- |
-| `empty` | `"0"` | vaultId、keyId、updatedAt、lastOperationId、payloadSchemaVersion、ciphertextSha256 为 null，ciphertextBytes=0 |
-| `active` | 正数 | 上述字段均有值；含当前密文长度和 SHA-256，但不含解密后的数量或字段名 |
-| `deleted` | 保留并递增的正数 | 保留最后 vaultId、updatedAt、lastOperationId；keyId、payloadSchemaVersion、ciphertextSha256=null，ciphertextBytes=0 |
+| 全量检查点 | 省略 `parentSha256` | `create`/`password_change` 必须全量；`snapshot` 可在任意版本全量。密文 `65,552..=16,777,232` 字节且 `(len - 16) % 65536 == 0`。提交后回收当前账户旧增量链，保留操作回执。 |
+| 加密增量 | 存在 `parentSha256` | 仅 `kind=snapshot`、`baseRevision > 0`、`revision % 8 != 0`；当前保留链增量层数 `< 7`；`parentSha256` 严格等于上一版 `ciphertextSha256`；同 `vaultId`/`keyId`/`salt`；密文 `65,552..=524,304` 字节且 `(len - 16) % 65536 == 0`。 |
 
-每份元信息含当前 `ownerGithubId` 和 `protocolVersion=1`。响应带 ETag。对该资源的 404 表示路由/协议或服务错误，**不能**表示没有备份。
+处理次序：
 
-`GET /snapshot` 必须带刚读取的 ETag：匹配且 active 返回该版本完整加密头与密文；版本变化返回 `412 revision_conflict`；empty/deleted 返回 `404 vault_empty` / `vault_deleted`。服务器不能用另一个版本的密文替代此次绑定的版本。
+1. 认证、限速与体积检查。
+2. 在当前账号范围查询 `operations_v2`；7 天内同一 `operationId` 且请求指纹相同（方法、路径、`If-Match`、原始请求体字节，不含 Authorization）直接重放原回执并设 `Idempotency-Replayed: true`，**优先于 CAS**；指纹不同返回 `409 idempotency_key_reused`。
+3. 校验 `If-Match`、DTO/密码学封装与增量规则、`key_epoch_changed`、`revision_conflict`、状态机和 `vaultId`/`keyId`/`salt`/`nonce`/`operationId` 不可复用约束（`used_values_v2` 永久记录承诺，即使 7 天回执过期后也拒绝复用旧 `operationId`）。
+4. 在 `BEGIN IMMEDIATE` 事务中原子写入 `vaults_v2`、更新/回收 `vault_revisions_v2`、写入 `operations_v2` 与 `used_values_v2`。
 
-## 5. 上传与原子前置条件
+服务端不解密、不验证 X-Wing/ML-DSA-65/Ed25519 签名或密码正确性，仅校验结构、长度、摘要和状态不变量。
 
-上传头部与密文结构详见 OpenAPI。HTTP 头 `Idempotency-Key` 必须和 body.operationId 一致；body.revision 必须为 body.baseRevision+1。
+## 6. 操作回执与删除语义
 
-处理次序的可观察语义必须是：
+`OperationReceipt` 结构与 V1 相同，保留期至少 7 天（`604,800` 秒）。全量检查点或删除回收旧增量链时 **不** 删除操作回执。
 
-1. 先认证与限制请求体积。
-2. 在当前账号范围查询操作 ID；已经提交的同一请求返回原回执，**优先于检查当前版本**。
-3. 同一个操作 ID 被用于不同方法、路径、If-Match 或请求体，返回 `409 idempotency_key_reused`。Authorization 不计入请求指纹，以便令牌续期后重试同一请求。
-4. 新操作核对 ETag、baseRevision、vault/key/salt 和 kind，原子提交密文、递增版本及回执。操作的“已提交”和快照变化不能分开出现。
-5. 响应不回传整个密文，只回传该操作的确认结果。
+`DELETE /v2/me/vault` 要求 `protocolVersion=2`、`baseRevision`、`operationId`、`expectedVaultId`；原子清除 `vault_revisions_v2` 与在线 `vaults_v2.snapshot`，写入 `deleted` 墓碑并保留回执与 `used_values_v2` 承诺。
 
-The encrypted snapshot body is opaque to this service. Portable preference fields added by client commit `f71ffd54` stay inside the authenticated ciphertext, so they require no server DTO, database column, OpenAPI field, protocol metadata, or size-limit change. The server must persist and return the complete envelope without decrypting, filtering, or reconstructing its plaintext.
+## 7. 错误合同
 
-| kind | 允许的当前状态 | 约束 |
+格式：`{"error":{"code":"...","message":"...","requestId":"UUID","currentRevision":"..."}}`。
+
+| HTTP | code | 语义 |
 | --- | --- | --- |
-| `create` | empty / deleted | 新 vaultId、keyId、盐；deleted 状态仍使用其现有 baseRevision，不能归零 |
-| `snapshot` | active | vaultId/keyId/盐不变；新 nonce，完整快照 |
-| `password_change` | active | vaultId 不变，keyId 与盐必须更换，完整快照同次提交 |
-
-密码是否正确只能由客户端通过解密验证。服务器只核对结构和密码代次，不能返回“密码验证通过”。新普通快照不能修改 key ID 或盐；遇到密码代次改变返回 `409 key_epoch_changed`，客户端保留本地变更并重新解锁。
-
-如果第一次创建发生竞争，只有一份 create 成功；另一方读取胜出的云端库，要求解锁和合并，不能自动换成强制覆盖。
-
-## 6. 操作回执与结果未知
-
-```json
-{
-  "operationId": "e1d8c32e-d209-4e56-8735-bc66b8684c71",
-  "status": "committed",
-  "kind": "snapshot",
-  "committedRevision": "8",
-  "committedAt": "2026-09-23T12:00:00Z",
-  "vaultId": "be406ca5-37fa-4b26-9a9a-74c1aad48eae",
-  "ciphertextSha256": "4a9f0f4489b2bdc4e6f7e3c1dc95d86694c0ea20a7bb05f27e783a2c6ea9db13"
-}
-```
-
-上例是结构示例，不对应加密测试向量。删除回执 `kind=delete`，ciphertextSha256=null。
-
-- 成功写/删响应带 `Idempotency-Replayed: true|false`。回执确认的是**该操作曾提交**，不保证其版本仍是云端最新版本。
-- 重放的旧回执不能降低客户端已见最高版本，也不能直接覆盖本地当前基线；先读取当前元信息收敛状态。
-- 操作 ID 的请求指纹和结果至少保留 **7 天（604800 秒）**。结果查询必须按认证账号隔离，其他账号查询同 ID 返回 404。
-- `202` 返回 `{operationId,status:"pending",retryAfterSeconds}`；客户端保留待核对状态，下次有效同步事件再查询或重试同一请求。
-- `404 operation_not_found` 不证明原写入一定失败，尤其不排除仍在传输或保留期已过。不能据此生成新 operation ID 盲目重放旧快照。
-- 网络超时、断连或响应无法校验时，把请求的**同一密文字节、头部、If-Match、operation ID**保存在本地待处理状态。先查回执或原样重试；保留期外先重新读取并解密当前头，与本地基线和变更合并。
-
-## 7. 删除语义
-
-`DELETE /v1/me/vault` 请求包含 protocolVersion、baseRevision、operationId、expectedVaultId。只允许删除刚读取的 active 库；删除成功使版本加一、移除可读取密文并生成 deleted 元信息与回执。密文和回执状态必须一致。
-
-对 already deleted / empty 的新删除操作分别返回 `409 vault_deleted` / `vault_empty`；相同 operation ID 的重试仍重放原成功回执。其他设备见到 deleted 后暂停自动回写，不能自动重建。注销、关闭同步和删除云端是不同操作。
-
-在线密文立即不可读；灾备清除上限为 30 天，见需求。保留版本墓碑不等于保留用户配置。旧协议备份是不同资源，不受本接口的删除隐式影响；迁移页面要明确说明旧备份是否另行删除。
-
-## 8. 错误合同
-
-格式：`{"error":{"code":"revision_conflict","message":"Cloud snapshot changed.","requestId":"UUID","currentRevision":"8"}}`。message 是简短非敏感说明，不作为程序判断依据；currentRevision 只在相关错误中出现。
-
-| HTTP | code | 客户端行为 |
-| --- | --- | --- |
-| 400 | invalid_request / unsupported_protocol / invalid_crypto_header | 不重试错误输入，保留数据；未知协议要求升级 |
-| 401 | unauthenticated / session_expired | 实际触发时重新交换/登录；不把登录失败当空库 |
-| 403 | wrong_oauth_app / owner_mismatch | 停止，检查登录或账号绑定；不改用其他账号 |
-| 404 | vault_empty / vault_deleted / operation_not_found | 仅按相应资源语义处理；普通路由404为服务/协议不可用 |
-| 409 | idempotency_key_reused / key_epoch_changed / vault_exists / vault_deleted / vault_empty / revision_exhausted | 修正操作、重新解锁或进入用户处理；不强制覆盖 |
-| 412 | revision_conflict | 读取新头，解密后三方合并或呈现冲突 |
-| 413 | payload_too_large | 不截断、不漏字段，保留未同步状态 |
-| 415 | unsupported_media_type | 使用 application/json |
-| 428 | precondition_required | 先读元信息，携带 If-Match |
-| 429 | rate_limited | 记录 Retry-After，在下一个有效触发处理 |
-| 500 / 503 | internal_error / service_unavailable | 读失败保留当前状态；写失败按结果未知核对 |
-
-客户端本地还需要 `weak_password`、`invalid_password_or_ciphertext`、`locked`、`conflict`、`unsupported_document_version`、`recovery_required` 等状态。这些不是服务器知道的密码验证结果。
-
-## 9. 接口联调必须证明
-
-认证应用归属及账号隔离、同名不同 GitHub ID、创建竞争、正常往返、相同 operation ID 重放、不同 body 复用操作 ID、密码变更竞争、下载版本绑定、删除墓碑、超额体积、未知加密配置、取消/超时后的结果核对，以及 HTTP 错误不引起本地数据覆盖。测试用假服务与临时数据，不使用真实用户密钥。
+| 400 | `invalid_request` / `unsupported_protocol` / `invalid_crypto_header` | 请求非法、协议版本不支持、封装/PQ 字段/增量规则不合法 |
+| 401 | `unauthenticated` / `session_expired` | 缺失或无效凭据、会话过期、模式不匹配或未在白名单内 |
+| 403 | `wrong_oauth_app` / `owner_mismatch` | OAuth 应用不匹配或 `ownerGithubId` 与认证账号不一致 |
+| 404 | `vault_empty` / `vault_deleted` / `revision_not_found` / `operation_not_found` | 对应资源不存在；未知路由（含 `/v1/*` 和非当前模式认证路由）返回 `404 invalid_request` |
+| 409 | `idempotency_key_reused` / `key_epoch_changed` / `vault_exists` / `vault_deleted` / `vault_empty` / `revision_exhausted` | 冲突或不可复用 |
+| 412 | `revision_conflict` | `If-Match` 或 `baseRevision` 与当前最新元信息不符 |
+| 413 | `payload_too_large` | 请求体超过 24 MiB、全量密文超过 16 MiB+16 或增量密文超过 512 KiB+16 |
+| 415 | `unsupported_media_type` | 非 `application/json` 或非 `identity` 编码 |
+| 428 | `precondition_required` | 缺失必需的 `If-Match` |
+| 429 | `rate_limited` | 超额，带 `Retry-After` |
+| 500 / 503 | `internal_error` / `service_unavailable` | 服务端故障、并发上限、数据库模式不匹配 |

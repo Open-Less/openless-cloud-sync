@@ -1,9 +1,9 @@
 use crate::{
     auth::{self, IdentityVerifier},
-    config::Config,
+    config::{AuthMode, Config},
     error::{ApiError, Result},
     protocol,
-    store::{Mutation, Store},
+    store::{Mutation, SNAPSHOT_PATH, Store, VAULT_PATH},
 };
 use axum::{
     Json, Router,
@@ -26,6 +26,7 @@ pub struct AppState {
     pub verifier: Arc<dyn IdentityVerifier>,
     in_flight: Semaphore,
 }
+
 impl AppState {
     pub fn new(config: Config, store: Store, verifier: Arc<dyn IdentityVerifier>) -> Self {
         Self {
@@ -137,7 +138,7 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
     } else {
         peer
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     if method == Method::OPTIONS {
         if origin.is_none() {
             return Err(ApiError::invalid());
@@ -175,7 +176,8 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
         );
         return Ok(response);
     }
-    if path == "/v1/capabilities" && method == Method::GET {
+    let auth_mode = state.config.auth_mode();
+    if path == "/v2/capabilities" && method == Method::GET {
         state
             .store
             .rate(
@@ -186,12 +188,22 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             )
             .await?;
         read_body(request, protocol::MAX_CONTROL, false).await?;
-        return Ok(Json(serde_json::json!({"protocolVersion":1,"cryptoProfile":protocol::PROFILE,
-            "githubClientId":state.config.github_client_id,"maxHttpBodyBytes":protocol::MAX_BODY,
-            "maxCiphertextBytes":protocol::MAX_CIPHERTEXT,"maxPlaintextJsonBytes":protocol::MAX_JSON,
-            "idempotencyRetentionSeconds":protocol::RETENTION,"maxBackupRetentionDays":7})).into_response());
+        return Ok(Json(serde_json::json!({
+            "protocolVersion": protocol::PROTOCOL_VERSION,
+            "authMode": auth_mode.as_str(),
+            "cryptoProfile": protocol::PROFILE,
+            "githubClientId": state.config.capabilities_client_id(),
+            "maxHttpBodyBytes": protocol::MAX_BODY,
+            "maxCiphertextBytes": protocol::MAX_CIPHERTEXT,
+            "maxPlaintextJsonBytes": protocol::MAX_JSON,
+            "idempotencyRetentionSeconds": protocol::RETENTION,
+            "maxBackupRetentionDays": 7
+        }))
+        .into_response());
     }
-    if path == "/v1/auth/github" && method == Method::POST {
+    let exchange_route = (auth_mode == AuthMode::Github && path == "/v2/auth/github")
+        || (auth_mode == AuthMode::Token && path == "/v2/auth/token");
+    if exchange_route && method == Method::POST {
         state
             .store
             .rate(
@@ -204,23 +216,26 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
         let token = Zeroizing::new(bearer(headers)?.to_owned());
         read_body(request, protocol::MAX_CONTROL, false).await?;
         let account = state.verifier.verify(&token).await?;
-        if !state.config.public_access
-            && !state.config.allowed_github_ids.contains(&account.github_id)
-        {
+        if !state.config.is_owner_allowed(&account.github_id) {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated"));
         }
-        return Ok(Json(auth::session(&state.store, account).await?).into_response());
+        return Ok(Json(auth::session(&state.store, auth_mode, account).await?).into_response());
     }
-    let known_route = (path == "/v1/auth/session" && method == Method::DELETE)
-        || (path == "/v1/me/vault" && matches!(method, Method::GET | Method::DELETE))
-        || (path == "/v1/me/vault/snapshot" && matches!(method, Method::GET | Method::PUT))
-        || (path.starts_with("/v1/me/operations/") && method == Method::GET);
+    let known_route = (path == "/v2/auth/session" && method == Method::DELETE)
+        || (path == VAULT_PATH && matches!(method, Method::GET | Method::DELETE))
+        || (path == SNAPSHOT_PATH && matches!(method, Method::GET | Method::PUT))
+        || (path.starts_with("/v2/me/vault/revisions/") && method == Method::GET)
+        || (path.starts_with("/v2/me/operations/") && method == Method::GET);
     if !known_route {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "invalid_request"));
     }
     // Limit invalid authentication attempts independently of valid account quotas.
     let token_hash = protocol::hash(bearer(headers)?.as_bytes());
-    let owner = match state.store.authenticate(token_hash.clone()).await {
+    let owner = match state
+        .store
+        .authenticate(token_hash.clone(), auth_mode)
+        .await
+    {
         Ok(owner) => owner,
         Err(error) => {
             state
@@ -235,7 +250,7 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             return Err(error);
         }
     };
-    if !state.config.public_access && !state.config.allowed_github_ids.contains(&owner) {
+    if !state.config.is_owner_allowed(&owner) {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated"));
     }
     let write = method != Method::GET;
@@ -249,12 +264,12 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
         )
         .await?;
     match (method.as_str(), path.as_str()) {
-        ("DELETE", "/v1/auth/session") => {
+        ("DELETE", "/v2/auth/session") => {
             read_body(request, protocol::MAX_CONTROL, false).await?;
-            state.store.revoke(token_hash).await?;
+            state.store.revoke(token_hash, auth_mode).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        ("GET", "/v1/me/vault") => {
+        ("GET", VAULT_PATH) => {
             let condition = one_header(headers, "if-none-match")?.map(str::to_owned);
             if let Some(tag) = &condition {
                 protocol::etag(Some(tag))?;
@@ -272,20 +287,13 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
                 .insert("etag", tag.parse().expect("generated ETag"));
             Ok(response)
         }
-        ("GET", "/v1/me/vault/snapshot") => {
+        ("GET", SNAPSHOT_PATH) => {
             let tag = protocol::etag(one_header(headers, "if-match")?)?.to_owned();
             read_body(request, protocol::MAX_CONTROL, false).await?;
             let bytes = state.store.download(owner, tag.clone()).await?;
-            let mut response = Body::from(bytes).into_response();
-            response
-                .headers_mut()
-                .insert("content-type", HeaderValue::from_static("application/json"));
-            response
-                .headers_mut()
-                .insert("etag", tag.parse().expect("validated ETag"));
-            Ok(response)
+            Ok(snapshot_response(bytes, &tag))
         }
-        ("PUT", "/v1/me/vault/snapshot") | ("DELETE", "/v1/me/vault") => {
+        ("PUT", SNAPSHOT_PATH) | ("DELETE", VAULT_PATH) => {
             let tag = one_header(headers, "if-match")?.map(str::to_owned);
             let id = one_header(headers, "idempotency-key")?
                 .ok_or_else(ApiError::invalid)?
@@ -312,9 +320,23 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             );
             Ok(response)
         }
+        ("GET", rev_path) if rev_path.starts_with("/v2/me/vault/revisions/") => {
+            let target = rev_path
+                .strip_prefix("/v2/me/vault/revisions/")
+                .ok_or_else(ApiError::invalid)?
+                .to_owned();
+            protocol::positive_revision(&target)?;
+            let tag = protocol::etag(one_header(headers, "if-match")?)?.to_owned();
+            read_body(request, protocol::MAX_CONTROL, false).await?;
+            let bytes = state
+                .store
+                .download_revision(owner, target, tag.clone())
+                .await?;
+            Ok(snapshot_response(bytes, &tag))
+        }
         _ => {
             let id = path
-                .strip_prefix("/v1/me/operations/")
+                .strip_prefix("/v2/me/operations/")
                 .ok_or_else(ApiError::invalid)?
                 .to_owned();
             protocol::uuid(&id)?;
@@ -322,6 +344,17 @@ async fn handle(state: &AppState, request: Request) -> Result<Response> {
             Ok(Json(state.store.operation(owner, id).await?).into_response())
         }
     }
+}
+
+fn snapshot_response(bytes: Vec<u8>, tag: &str) -> Response {
+    let mut response = Body::from(bytes).into_response();
+    response
+        .headers_mut()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    response
+        .headers_mut()
+        .insert("etag", tag.parse().expect("validated ETag"));
+    response
 }
 
 fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
@@ -334,6 +367,7 @@ fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>>
         .map(|v| v.to_str().map_err(|_| ApiError::invalid()))
         .transpose()
 }
+
 fn bearer(headers: &HeaderMap) -> Result<&str> {
     let header = one_header(headers, "authorization")?
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated"))?;
@@ -349,6 +383,7 @@ fn bearer(headers: &HeaderMap) -> Result<&str> {
     }
     Ok(token)
 }
+
 async fn read_body(request: Request, limit: usize, json: bool) -> Result<Vec<u8>> {
     if let Some(length) = one_header(request.headers(), "content-length")? {
         let length = length.parse::<u64>().map_err(|_| ApiError::invalid())?;

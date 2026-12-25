@@ -12,27 +12,33 @@ async fn export_contract_samples() {
             .iter()
             .map(|(k, v)| (k.as_str().to_owned(), json!(v.to_str().unwrap())))
             .collect::<serde_json::Map<_, _>>();
-        samples.push(json!({"path":path,"method":method,"status":reply.status.to_string(),"headers":headers,"body":reply.json}));
+        samples.push(json!({
+            "path": path,
+            "method": method,
+            "status": reply.status.to_string(),
+            "headers": headers,
+            "body": reply.json
+        }));
     };
     record(
-        "/v1/capabilities",
+        "/v2/capabilities",
         "get",
-        &f.request("GET", "/v1/capabilities", None, &[], vec![])
+        &f.request("GET", "/v2/capabilities", None, &[], vec![])
             .await,
     );
     let auth = f
-        .request("POST", "/v1/auth/github", Some("github-alice"), &[], vec![])
+        .request("POST", "/v2/auth/github", Some("github-alice"), &[], vec![])
         .await;
-    record("/v1/auth/github", "post", &auth);
+    record("/v2/auth/github", "post", &auth);
     let token = auth.json["accessToken"].as_str().unwrap();
     let empty = f.meta(token).await;
-    record("/v1/me/vault", "get", &empty);
+    record("/v2/me/vault", "get", &empty);
     record(
-        "/v1/me/vault/snapshot",
+        "/v2/me/vault/snapshot",
         "get",
         &f.request(
             "GET",
-            "/v1/me/vault/snapshot",
+            "/v2/me/vault/snapshot",
             Some(token),
             &[("if-match", empty.tag())],
             vec![],
@@ -41,43 +47,74 @@ async fn export_contract_samples() {
     );
     let create = sample("11");
     record(
-        "/v1/me/vault/snapshot",
+        "/v2/me/vault/snapshot",
         "put",
         &f.put(token, empty.tag(), &create).await,
     );
-    let meta = f.meta(token).await;
-    record("/v1/me/vault", "get", &meta);
+    let meta1 = f.meta(token).await;
+    record("/v2/me/vault", "get", &meta1);
     record(
-        "/v1/me/vault",
+        "/v2/me/vault",
         "get",
         &f.request(
             "GET",
-            "/v1/me/vault",
+            "/v2/me/vault",
             Some(token),
-            &[("if-none-match", meta.tag())],
+            &[("if-none-match", meta1.tag())],
+            vec![],
+        )
+        .await,
+    );
+    let delta2 = next_delta(&create, 3);
+    record(
+        "/v2/me/vault/snapshot",
+        "put",
+        &f.put(token, meta1.tag(), &delta2).await,
+    );
+    let meta2 = f.meta(token).await;
+    record(
+        "/v2/me/vault/snapshot",
+        "get",
+        &f.request(
+            "GET",
+            "/v2/me/vault/snapshot",
+            Some(token),
+            &[("if-match", meta2.tag())],
             vec![],
         )
         .await,
     );
     record(
-        "/v1/me/vault/snapshot",
+        "/v2/me/vault/revisions/{revision}",
         "get",
         &f.request(
             "GET",
-            "/v1/me/vault/snapshot",
+            "/v2/me/vault/revisions/1",
             Some(token),
-            &[("if-match", meta.tag())],
+            &[("if-match", meta2.tag())],
             vec![],
         )
         .await,
     );
     record(
-        "/v1/me/operations/{operationId}",
+        "/v2/me/vault/revisions/{revision}",
+        "get",
+        &f.request(
+            "GET",
+            "/v2/me/vault/revisions/99",
+            Some(token),
+            &[("if-match", meta2.tag())],
+            vec![],
+        )
+        .await,
+    );
+    record(
+        "/v2/me/operations/{operationId}",
         "get",
         &f.request(
             "GET",
             &format!(
-                "/v1/me/operations/{}",
+                "/v2/me/operations/{}",
                 create["operationId"].as_str().unwrap()
             ),
             Some(token),
@@ -86,16 +123,21 @@ async fn export_contract_samples() {
         )
         .await,
     );
-    let delete = json!({"protocolVersion":1,"baseRevision":"1","operationId":uuid::Uuid::new_v4().to_string(),"expectedVaultId":create["vaultId"]});
+    let delete = json!({
+        "protocolVersion": 2,
+        "baseRevision": "2",
+        "operationId": uuid::Uuid::new_v4().to_string(),
+        "expectedVaultId": create["vaultId"]
+    });
     record(
-        "/v1/me/vault",
+        "/v2/me/vault",
         "delete",
         &f.request(
             "DELETE",
-            "/v1/me/vault",
+            "/v2/me/vault",
             Some(token),
             &[
-                ("if-match", meta.tag()),
+                ("if-match", meta2.tag()),
                 ("idempotency-key", delete["operationId"].as_str().unwrap()),
                 ("content-type", "application/json"),
             ],
@@ -103,16 +145,37 @@ async fn export_contract_samples() {
         )
         .await,
     );
-    record("/v1/me/vault", "get", &f.meta(token).await);
+    record("/v2/me/vault", "get", &f.meta(token).await);
     record(
-        "/v1/auth/session",
+        "/v2/auth/session",
         "delete",
-        &f.request("DELETE", "/v1/auth/session", Some(token), &[], vec![])
+        &f.request("DELETE", "/v2/auth/session", Some(token), &[], vec![])
             .await,
     );
-    record("/v1/me/vault", "get", &f.meta(token).await);
+    record("/v2/me/vault", "get", &f.meta(token).await);
+
+    let tk = Fixture::token_mode(false);
+    record(
+        "/v2/capabilities",
+        "get",
+        &tk.request("GET", "/v2/capabilities", None, &[], vec![])
+            .await,
+    );
+    record(
+        "/v2/auth/token",
+        "post",
+        &tk.request(
+            "POST",
+            "/v2/auth/token",
+            Some(TEST_STATIC_TOKEN),
+            &[],
+            vec![],
+        )
+        .await,
+    );
+
     if let Ok(path) = std::env::var("SYNC_CONTRACT_SAMPLES") {
         std::fs::write(path, serde_json::to_vec(&samples).unwrap()).unwrap();
     }
-    assert_eq!(samples.len(), 13);
+    assert_eq!(samples.len(), 18);
 }

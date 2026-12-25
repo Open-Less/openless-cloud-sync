@@ -58,7 +58,7 @@ def main():
         path = directory / "nginx.conf"
         path.write_text(config)
         subprocess.run(nginx_command + ["-t", "-p", str(directory) + "/", "-c", str(path)], check=True)
-        environment = {**os.environ, "SYNC_BIND": f"127.0.0.1:{api_port}", "SYNC_DATABASE": str(directory / "sync.db"),
+        environment = {**os.environ, "SYNC_BIND": f"127.0.0.1:{api_port}", "SYNC_DATABASE": str(directory / "sync-v2.db"),
                        "SYNC_GITHUB_CLIENT_ID": "synthetic_test_app", "SYNC_GITHUB_CLIENT_SECRET": "synthetic-test-only-client-secret",
                        "SYNC_ALLOW_LOCAL_HTTP": "false", "SYNC_ACCESS_MODE": "restricted", "SYNC_ALLOWED_GITHUB_IDS": "12345"}
         log = (directory / "output.log").open("wb")
@@ -68,8 +68,10 @@ def main():
         try:
             for _ in range(100):
                 try:
-                    with urllib.request.urlopen(f"https://localhost:{tls_port}/v1/capabilities", context=context, timeout=2) as response:
-                        assert json.load(response)["protocolVersion"] == 1
+                    with urllib.request.urlopen(f"https://localhost:{tls_port}/v2/capabilities", context=context, timeout=2) as response:
+                        payload = json.load(response)
+                        assert payload["protocolVersion"] == 2
+                        assert payload["authMode"] == "github"
                         assert response.headers["Strict-Transport-Security"] == "max-age=31536000"
                         assert response.headers.get_all("Cache-Control") == ["no-store"]
                     break
@@ -89,8 +91,9 @@ def main():
                 except urllib.error.HTTPError as error:
                     raise AssertionError(f"static endpoint {path}: HTTP {error.code}") from error
             for path, headers, status, code in [
-                ("/v1/me/vault", {}, 401, "unauthenticated"),
-                ("/v1/me/vault/snapshot", {"Content-Length": "25165825"}, 413, "payload_too_large"),
+                ("/v1/capabilities", {}, 404, "invalid_request"),
+                ("/v2/me/vault", {}, 401, "unauthenticated"),
+                ("/v2/me/vault/snapshot", {"Content-Length": "25165825"}, 413, "payload_too_large"),
             ]:
                 request = urllib.request.Request(f"https://localhost:{tls_port}{path}", headers=headers)
                 try:

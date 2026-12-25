@@ -1,4 +1,5 @@
 use crate::{
+    config::AuthMode,
     error::{ApiError, Result},
     protocol,
     store::Store,
@@ -6,8 +7,11 @@ use crate::{
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin, time::Duration};
 use zeroize::Zeroizing;
+
+pub const MIN_STATIC_TOKEN_BYTES: usize = 32;
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +21,7 @@ pub struct Account {
 }
 
 pub type VerifyFuture<'a> = Pin<Box<dyn Future<Output = Result<Account>> + Send + 'a>>;
+
 pub trait IdentityVerifier: Send + Sync {
     fn verify<'a>(&'a self, token: &'a str) -> VerifyFuture<'a>;
 }
@@ -71,7 +76,7 @@ impl GithubVerifier {
             .await
             .map_err(|_| ApiError::unavailable())?
         {
-            if bytes.len() + chunk.len() > 65536 {
+            if bytes.len() + chunk.len() > 65_536 {
                 return Err(ApiError::unavailable());
             }
             bytes.extend_from_slice(&chunk);
@@ -85,9 +90,12 @@ impl GithubVerifier {
             return Err(ApiError::unavailable());
         }
         if let Some(expires) = checked.expires_at {
-            let expires = chrono::DateTime::parse_from_rfc3339(&expires)
-                .map_err(|_| ApiError::unavailable())?;
-            if expires.timestamp() <= chrono::Utc::now().timestamp() {
+            let expires = time::OffsetDateTime::parse(
+                &expires,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map_err(|_| ApiError::unavailable())?;
+            if expires.unix_timestamp() <= time::OffsetDateTime::now_utc().unix_timestamp() {
                 return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated"));
             }
         }
@@ -104,36 +112,87 @@ impl IdentityVerifier for GithubVerifier {
     }
 }
 
+pub struct StaticTokenVerifier {
+    token_sha256: Zeroizing<[u8; 32]>,
+    account: Account,
+}
+
+impl StaticTokenVerifier {
+    pub fn new(token_sha256: Zeroizing<[u8; 32]>, user_id: String, login: String) -> Self {
+        Self {
+            token_sha256,
+            account: Account {
+                github_id: user_id,
+                login,
+            },
+        }
+    }
+}
+
+impl IdentityVerifier for StaticTokenVerifier {
+    fn verify<'a>(&'a self, token: &'a str) -> VerifyFuture<'a> {
+        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(token.as_bytes())));
+        let matches = constant_time_eq(&digest, &self.token_sha256);
+        let valid_len = token.len() >= MIN_STATIC_TOKEN_BYTES;
+        let account = self.account.clone();
+        Box::pin(async move {
+            if !valid_len || !matches {
+                return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated"));
+            }
+            Ok(account)
+        })
+    }
+}
+
+fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 #[derive(Deserialize)]
 struct CheckedToken {
     app: CheckedApp,
     user: CheckedUser,
     expires_at: Option<String>,
 }
+
 #[derive(Deserialize)]
 struct CheckedApp {
     client_id: String,
 }
+
 #[derive(Deserialize)]
 struct CheckedUser {
     id: u64,
     login: String,
 }
 
-pub async fn session(store: &Store, account: Account) -> Result<serde_json::Value> {
+pub async fn session(
+    store: &Store,
+    auth_mode: AuthMode,
+    account: Account,
+) -> Result<serde_json::Value> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::fill(bytes.as_mut()).map_err(|_| ApiError::unavailable())?;
     let token = Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_ref()));
     store
         .issue_session(
             account.github_id.clone(),
+            auth_mode,
             protocol::hash(token.as_bytes()),
-            chrono::Utc::now().timestamp() + 900,
+            time::OffsetDateTime::now_utc().unix_timestamp() + 900,
         )
         .await?;
-    Ok(
-        serde_json::json!({"protocolVersion":1,"accessToken":token.as_str(),"tokenType":"Bearer","expiresIn":900,"account":account}),
-    )
+    Ok(serde_json::json!({
+        "protocolVersion": protocol::PROTOCOL_VERSION,
+        "accessToken": token.as_str(),
+        "tokenType": "Bearer",
+        "expiresIn": 900,
+        "account": account
+    }))
 }
 
 #[cfg(test)]
@@ -191,7 +250,11 @@ mod tests {
 
     #[tokio::test]
     async fn github_verification_uses_application_credentials_and_numeric_id() {
-        let (verifier,task)=verifier(200,json!({"app":{"client_id":"test-app"},"user":{"id":9007199254740993u64,"login":"renamed"},"expires_at":null,"token":"ignored-returned-token"})).await;
+        let (verifier, task) = verifier(
+            200,
+            json!({"app":{"client_id":"test-app"},"user":{"id":9007199254740993u64,"login":"renamed"},"expires_at":null,"token":"ignored-returned-token"}),
+        )
+        .await;
         let account = verifier.verify("github-user-token").await.unwrap();
         assert_eq!(account.github_id, "9007199254740993");
         assert_eq!(account.login, "renamed");
@@ -234,5 +297,31 @@ mod tests {
             );
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn static_token_verifier_checks_digest_and_minimum_length() {
+        let valid_token = "synthetic-static-bearer-token-at-least-32-bytes";
+        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(valid_token.as_bytes())));
+        let verifier = StaticTokenVerifier::new(digest, "42".into(), "owner".into());
+        let account = verifier.verify(valid_token).await.unwrap();
+        assert_eq!(account.github_id, "42");
+        assert_eq!(account.login, "owner");
+        assert_eq!(
+            verifier
+                .verify("synthetic-static-bearer-token-at-least-32-bytez")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "unauthenticated"
+        );
+        let short_token = "too-short-token";
+        let short_digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(short_token.as_bytes())));
+        let short_verifier = StaticTokenVerifier::new(short_digest, "42".into(), "owner".into());
+        assert_eq!(
+            short_verifier.verify(short_token).await.err().unwrap().code,
+            "unauthenticated"
+        );
     }
 }

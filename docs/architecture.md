@@ -1,45 +1,44 @@
 # 服务端架构
 
-更新：2026-09-23；实现版本 `0.1.0`；wire 合同仍为 `1.0-draft.1`。
+更新：2026-12-25；服务端实现 V2 协议（`protocolVersion=2`，`openless-hybrid-v2`）。
 
 ## 进程与存储
 
-专用 HTTPS nginx 虚拟主机 → 回环地址上的 Axum 服务 → 本机 SQLite。独立于市场服务，没有 `/me/sync` 路由、跨项目数据库或客户端恢复能力。客户端密码学只出现在互操作测试中，服务运行依赖不包含 Argon2 或 XChaCha20 解密实现。
+专用 HTTPS nginx 虚拟主机 → 回环地址上的 Axum 服务 → 本机 SQLite（默认 `data/sync-v2.db`）。独立于市场服务，没有 `/me/sync` 和 `/v1/*` 路由。服务运行依赖不包含 Argon2、HKDF、X-Wing、ML-DSA、Ed25519 或 XChaCha20 实现。
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/server.rs` | 认证前后边界、HTTPS 代理、Origin 白名单、体积/超时/并发限制、HTTP 路由、脱敏日志 |
-| `src/auth.rs` | 现有 OpenLess GitHub OAuth App 核验、numeric ID、900 秒随机同步令牌 |
-| `src/protocol.rs` | 严格 DTO、uint64 十进制版本、UUIDv4、固定 cryptoProfile、规范 base64url、密文哈希和长度 |
-| `src/store.rs` | CAS、原子快照和回执、删除墓碑、nonce/盐/ID 重用保护、会话、持久化滑动窗口限流 |
-| `src/config.rs` | 环境配置和启动时校验；生产只绑定回环地址 |
-| `migrations/001_initial.sql` | SQLite schema v1；启动事务迁移，拒绝读取未来版本 |
-| `scripts/`、`deploy/` | 验证、备份与清理、版本化部署、systemd 与 nginx 配置 |
+| `src/main.rs` | 单一组装根：加载 `Config`、打开绑定 `auth_mode` 的 `Store`、注入 `GithubVerifier` 或 `StaticTokenVerifier`、启动维护任务与 HTTP 服务 |
+| `src/config.rs` | 环境变量解析与互斥 `AuthConfig`（`Github` / `Token`），禁止混配、开发身份或任意上游；默认数据库 `data/sync-v2.db` |
+| `src/protocol.rs` | 纯协议校验：V2 常量、PQ 字段与长度、可选非 null `parentSha256`、增量约束、uint64 十进制版本、UUIDv4、强 ETag、SHA-256 hex |
+| `src/auth.rs` | `IdentityVerifier` 端口、`GithubVerifier` 适配器、`StaticTokenVerifier` 适配器（SHA-256 + 常量时间比较 + ≥32 字节校验）、900 秒随机同步会话签发 |
+| `src/store.rs` | V2 SQLite 事务迁移与模式绑定、CAS、保留链存储与回收、不可复用承诺、原子回执、会话与持久化滑动窗口限流 |
+| `src/server.rs` | Axum 分发、HTTPS 代理边界、Origin 白名单、体积/超时/并发限制、`/v2/*` 路由、脱敏日志 |
+| `src/error.rs` | 结构化 JSON 错误响应与安全错误映射 |
+| `migrations/002_v2.sql` | V2 独立表 schema，原子事务迁移并写入 `PRAGMA user_version = 2` |
+| `migrations/001_initial.sql` | 仅作历史 V1 表结构测试夹具保留，运行代码不执行 |
 
-每个账号最多保留一个可读取快照。元信息为 empty/active/deleted；empty 的 revision 为 0，其他状态继续递增，删后重建也不归零。版本作为十进制文本保存、按 Rust `u64` 校验，不依赖 SQLite 有符号整数或 JavaScript 浮点数。
+## 数据库隔离与模式绑定
 
-所有写入用 `BEGIN IMMEDIATE`，在同一事务中检查回执、比较版本、写入快照/墓碑及回执。操作 ID 只在账号内唯一。请求指纹覆盖方法、路径、原始 If-Match 和原始 body 字节；更换访问令牌不改变指纹。相同请求优先重放原回执，body 空格变化也属于不同请求。失败事务不会留下 nonce 或部分快照。SQLite 在专用阻塞线程中执行，HTTP 取消后已经开始的事务可以完成，客户端必须核对结果。
+V2 使用独立表：`service_meta_v2`、`vaults_v2`、`vault_revisions_v2`、`operations_v2`、`sessions_v2`、`rate_events_v2`、`used_values_v2`。
 
-服务同步提交，不建立持久化 pending 队列；当前通常返回 200 committed 或 404 operation_not_found。合同的 202 供未来异步实现使用。404 仍不能证明仍在传输的操作没有提交。
+- 新建数据库（`user_version = 0`）执行 `migrations/002_v2.sql`，在 `service_meta_v2` 写入 `auth_mode`（`github` 或 `token`）与 `protocol_version = 2`。
+- 若打开既有 V1 数据库（`user_version = 1`）：`token` 模式直接拒绝启动；`github` 模式仅在同一事务中新增 `*_v2` 表并绑定 `auth_mode = 'github'`，不读取、不迁移、不修改、不删除任何旧 V1 表，V1 会话/快照/回执在 V2 运行路径完全不可访问。
+- 已为 V2 的数据库（`user_version = 2`）每次启动校验 `service_meta_v2.auth_mode` 与当前配置严格一致，不一致拒绝启动；`sessions_v2` 行级同时记录并校验 `auth_mode`。
+- 拒绝读取 `user_version > 2` 的未来数据库版本。
 
-## 认证与数据边界
+## 增量链与事务语义
 
-GitHub `POST /applications/{client_id}/token` 使用现有 OpenLess OAuth App 的 client ID/secret 和固定 `2026-03-10` API 版本，禁止重定向。只使用核验响应中的 numeric user ID，额外核对 app.client_id 和有效期。上游 404 不能区分无效令牌与其他应用令牌，统一返回 401；成功响应中应用不一致返回 403 wrong_oauth_app。上游应用凭据失效或限流返回 503，不冒充用户登录失败。
+- `vaults_v2` 保存最新元信息与最新快照字节；`vault_revisions_v2` 保存当前保留链（1 个全量检查点 + 最多 7 层加密增量，外键绑定 `vaults_v2(owner)`）。
+- 任意全量提交（`create`、`password_change`、省略 `parentSha256` 的 `snapshot`）原子清除该账户旧链后写入新检查点；`DELETE` 原子清除该账户全部链行并写入 `deleted` 墓碑。`operations_v2` 回执不受链回收影响，按 7 天窗口保留。
+- `used_values_v2` 永久记录 `vault`、`key`、`salt`、`nonce:{key_id}` 和 `op` 的 SHA-256 承诺，防止密码切换、删除重建或回执过期后复用旧值。
+- `GET /v2/me/vault/revisions/{revision}` 在读事务内先校验最新 `If-Match` 与 `active` 状态，再按 `(owner, revision)` 返回原始快照 JSON，响应头附同一最新 `ETag`。
+- 所有写入在 `BEGIN IMMEDIATE` 中执行并由 `spawn_blocking` 隔离，HTTP 取消不会中断已开始提交的事务。
 
-GitHub 用户令牌不入库。同步令牌来自操作系统随机数，32 字节，仅保存 SHA-256 和 900 秒期限。注销删除当前 hash。生产二进制没有开发身份头、假登录、上游 URL 覆盖或服务端密码接口。默认 restricted 模式只允许显式列出的 GitHub ID；没有名单时无人可登录，public 模式须显式配置。
+## 认证、限额与日志
 
-JSON 直接反序列化到严格 DTO，拒绝重复字段、未知字段、错误类型和不符合协议的数字。校验前不执行 KDF。服务器只能验证加密封装，不能证明恶意客户端所传字节确实经过正确加密，也不能确认密码正确。
-
-日志只含请求随机 ID、状态、耗时及固定故障事件，不含 URI、账号、IP、Authorization、请求体或上游响应。nginx 禁用访问日志、关闭请求与响应磁盘缓冲，覆盖而非追加客户端提供的代理身份头。错误 body 的 requestId 与应用 X-Request-Id 一致；代理拒绝请求时单独生成 UUIDv4 格式诊断 ID。
-
-## 限额与生命周期
-
-HTTP 体 24 MiB，控制接口 8 KiB，密文最多 16,777,232 字节；校验长度、65536 字节填充块和 SHA-256。服务最多同时处理 8 个请求；nginx 每 IP 8 条、该服务总计 32 条连接。总请求时限 60 秒；GitHub 连接 10 秒、请求 30 秒。部署的 1 GiB 服务内存上限适用于初期小规模运行；扩容前用真实快照分布压测。
-
-认证每 IP 20 次/滚动 60 秒，私有读取每账号 120 次，写/删每账号 30 次。限流记录在 SQLite 中，重启不清零；不信任客户端传入的 IP。幂等结果至少保留 7 天；后台维护只清理服务自身过期记录，不发起客户端同步任务。
-
-SQLite 使用 FULL synchronous、DELETE journal、secure_delete，避免 WAL 和空闲页长留旧密文。删除后的在线 API 即刻不可读，回执和墓碑无正文。只保存盐/库 ID/密码代次/nonce 的不可逆承诺用于防重用，无历史快照读取接口。
-
-灾备副本通过 SQLite backup API 获取一致视图，不备份登录会话。默认每日备份、每小时清理，删除阈值为 6 天 23 小时，给公开的 7 天上限留出运行余量。停止服务器、云盘快照、额外备份或人工复制时，运行方须继续执行同样的到期清理；此服务无法清理未知的供应商副本。
-
-参考：[GitHub token 核验](https://docs.github.com/en/rest/apps/oauth-applications#check-a-token)、[RFC 9106](https://www.rfc-editor.org/rfc/rfc9106.html)、[libsodium XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction)。
+- `github` 模式使用固定 `https://api.github.com/applications/{client_id}/token`（`x-github-api-version: 2026-03-10`），禁止重定向，仅按 numeric ID 隔离数据，支持 `restricted`/`public`。
+- `token` 模式仅接受预配置 `SYNC_SELF_HOSTED_TOKEN_SHA256`（64 位小写 hex，拒绝全零及空串摘要）与正整数 `SYNC_SELF_HOSTED_USER_ID`；只允许 `SYNC_ACCESS_MODE=restricted` 且禁止混配 GitHub 变量。
+- HTTP 体 24 MiB、控制体 8 KiB、全量密文最大 16,777,232 字节、增量密文最大 524,304 字节；并发上限 8、总超时 60 秒；滑动窗口限流持久化在 `rate_events_v2`（公共/无效认证 120/min/IP，交换 20/min/IP，私有读取 120/min/owner，写/删 30/min/owner）。
+- 日志仅含 `request_id`、`status`、`elapsed_ms` 及固定事件名，不含 URI、IP、账号、Authorization、令牌或摘要。
+- 备份脚本 `scripts/backup.py` 使用 SQLite backup API 复制到 `sync-v2-*.sqlite3`，仅清空 `sessions_v2` 和 `rate_events_v2` 并校验完整性，保留期上限 7 天。

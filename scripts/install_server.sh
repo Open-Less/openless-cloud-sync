@@ -31,7 +31,7 @@ for command in systemctl nginx python3 curl install sha256sum git; do command -v
     exit 1
 }
 if grep -q 'REPLACE_WITH' "$sync_env"; then
-    echo 'Configure the existing OpenLess OAuth credentials before installation.' >&2
+    echo 'Configure authentication credentials before installation.' >&2
     exit 1
 fi
 [[ $(stat -c '%a' "$sync_env") == 600 && $(stat -c '%U' "$sync_env") == root ]] || {
@@ -106,7 +106,7 @@ systemctl reload nginx
 sync_origin="https://$sync_domain"
 [[ "$sync_https_port" == 443 ]] || sync_origin="$sync_origin:$sync_https_port"
 # nginx reload returns before its master has finished binding a newly added port.
-curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 15 --resolve "$sync_domain:$sync_https_port:127.0.0.1" "$sync_origin/v1/capabilities" > /dev/null
+curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 15 --resolve "$sync_domain:$sync_https_port:127.0.0.1" "$sync_origin/v2/capabilities" > /dev/null
 curl --fail --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 --max-time 15 --resolve "$sync_domain:$sync_https_port:127.0.0.1" "$sync_origin/source.tar.gz" -o "$sync_stage/published-source.tar.gz"
 cmp "$sync_release/source.tar.gz" "$sync_stage/published-source.tar.gz"
 for sync_file in openless-cloud-sync-backup.service openless-cloud-sync-backup.timer openless-cloud-sync-prune.service openless-cloud-sync-prune.timer; do
@@ -116,5 +116,5 @@ systemctl daemon-reload
 systemctl start openless-cloud-sync-prune.service openless-cloud-sync-backup.service
 systemctl enable "$sync_unit"
 systemctl enable --now openless-cloud-sync-backup.timer openless-cloud-sync-prune.timer
-echo "Deployment healthy: $sync_origin/v1/capabilities"
+echo "Deployment healthy: $sync_origin/v2/capabilities"
 echo "Release: $sync_release"
