@@ -23,7 +23,7 @@
 V2 使用独立表：`service_meta_v2`、`vaults_v2`、`vault_revisions_v2`、`operations_v2`、`sessions_v2`、`rate_events_v2`、`used_values_v2`。
 
 - 新建数据库（`user_version = 0`）执行 `migrations/002_v2.sql`，在 `service_meta_v2` 写入 `auth_mode`（`github` 或 `token`）与 `protocol_version = 2`。
-- 若打开既有 V1 数据库（`user_version = 1`）：`token` 模式直接拒绝启动；`github` 模式仅在同一事务中新增 `*_v2` 表并绑定 `auth_mode = 'github'`，不读取、不迁移、不修改、不删除任何旧 V1 表，V1 会话/快照/回执在 V2 运行路径完全不可访问。
+- 两种认证模式都拒绝打开 V1 库（`user_version = 1`）及已有业务对象的未标记库。检查在修改 SQLite 日志模式前执行。旧服务继续使用原库。
 - 已为 V2 的数据库（`user_version = 2`）每次启动校验 `service_meta_v2.auth_mode` 与当前配置严格一致，不一致拒绝启动；`sessions_v2` 行级同时记录并校验 `auth_mode`。
 - 拒绝读取 `user_version > 2` 的未来数据库版本。
 

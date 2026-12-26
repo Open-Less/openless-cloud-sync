@@ -45,11 +45,15 @@ class BackupTests(unittest.TestCase):
             expired.write_bytes(b"expired-ciphertext")
             old = time.time() - 7 * 86400
             os.utime(expired, (old, old))
+            legacy = directory / "sync-20260901T010000.sqlite3"
+            legacy.write_bytes(b"legacy-ciphertext")
+            os.utime(legacy, (old, old))
             unrelated = directory / "unrelated.txt"
             unrelated.write_text("keep")
             self.assertEqual(backup.prune(directory, time.time()), 1)
             self.assertFalse(expired.exists())
             self.assertTrue(target.exists())
+            self.assertEqual(legacy.read_bytes(), b"legacy-ciphertext")
             self.assertTrue(unrelated.exists())
             with sqlite3.connect(source) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM sessions_v2").fetchone(), (1,))

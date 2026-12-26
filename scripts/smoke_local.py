@@ -106,8 +106,8 @@ def smoke_github_mode(executable: Path) -> None:
         root = Path(temporary)
         database = root / "sync-v2.db"
         logfile = root / "service.log"
-        # Seed a legacy V1 database first to prove V2 leaves V1 tables untouched and inaccessible.
-        with sqlite3.connect(database) as db:
+        legacy = root / "sync.db"
+        with sqlite3.connect(legacy) as db:
             db.executescript((ROOT / "migrations/001_initial.sql").read_text(encoding="utf-8"))
             db.execute("INSERT INTO sessions VALUES(?,?,?)", (hashlib.sha256(legacy_token.encode()).hexdigest(), "12345", int(time.time()) + 900))
             legacy_meta = {"protocolVersion": 1, "state": "empty", "ownerGithubId": "12345", "revision": "0", "vaultId": None, "keyId": None, "updatedAt": None, "payloadSchemaVersion": None, "ciphertextBytes": 0, "ciphertextSha256": None, "lastOperationId": None}
@@ -123,6 +123,10 @@ def smoke_github_mode(executable: Path) -> None:
             "SYNC_ACCESS_MODE": "restricted",
             "SYNC_ALLOWED_GITHUB_IDS": "12345",
         }
+        original = legacy.read_bytes()
+        rejected = subprocess.run([str(executable)], env={**env, "SYNC_DATABASE": str(legacy)},
+                                  capture_output=True, timeout=10)
+        assert rejected.returncode != 0 and legacy.read_bytes() == original
         vault_id, key_id = str(uuid.uuid4()), str(uuid.uuid4())
         salt = bytes(range(16))
         rev1 = make_snapshot("12345", "0", "1", "create", vault_id, key_id, salt, bytes([1] * 24))
@@ -178,7 +182,8 @@ def smoke_github_mode(executable: Path) -> None:
         finally:
             process.terminate()
             process.wait(timeout=15)
-        with sqlite3.connect(database) as db:
+        assert legacy.read_bytes() == original
+        with sqlite3.connect(legacy) as db:
             assert db.execute("SELECT snapshot FROM vaults WHERE owner='12345'").fetchone() == (b"legacy-v1-blob",)
             assert db.execute("SELECT count(*) FROM sessions").fetchone() == (1,)
         logs = logfile.read_text(encoding="utf-8")

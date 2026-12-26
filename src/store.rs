@@ -15,7 +15,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 pub const SNAPSHOT_PATH: &str = "/v2/me/vault/snapshot";
 pub const VAULT_PATH: &str = "/v2/me/vault";
 const SCHEMA_VERSION: i64 = 2;
-const LEGACY_V1_VERSION: i64 = 1;
 const PROTOCOL_VERSION_META: &str = "2";
 
 #[derive(Clone)]
@@ -67,23 +66,27 @@ impl Store {
     pub fn open(path: impl AsRef<Path>, auth_mode: AuthMode) -> Result<Self> {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(10))?;
-        // DELETE journal and secure_delete avoid retaining old ciphertext in WAL/free pages.
-        db.execute_batch(
-            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON;",
-        )?;
+        // Check ownership before changing journal mode or creating any tables.
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 => migrate_v2(&mut db, auth_mode)?,
-            LEGACY_V1_VERSION => {
-                // Legacy V1 databases are GitHub-only; never attach token mode to one.
-                if auth_mode != AuthMode::Github {
-                    tracing::error!(event = "legacy_v1_auth_mode_mismatch");
+            0 => {
+                let occupied: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema)",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if occupied {
                     return Err(ApiError::unavailable());
                 }
-                migrate_v2(&mut db, auth_mode)?;
             }
             SCHEMA_VERSION => verify_binding(&db, auth_mode)?,
             _ => return Err(ApiError::unavailable()),
+        }
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON;",
+        )?;
+        if version == 0 {
+            migrate_v2(&mut db, auth_mode)?;
         }
         Ok(Self(Arc::new(Mutex::new(db))))
     }

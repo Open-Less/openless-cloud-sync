@@ -23,7 +23,7 @@ cargo build --release --locked
 - 10 个 V2 合同操作（每种认证模式启用 9 个）：能力（含 `authMode`）、GitHub 换令牌、自托管静态 Bearer 换令牌、注销、库元信息、最新快照下载、保留链历史版本下载、上传、删除、回执查询（`/v2/auth/github` 与 `/v2/auth/token` 按 `SYNC_AUTH_MODE` 互斥启用）。
 - `openless-hybrid-v2` / `ol-json-pad64k-v2` 封装校验：`kemCiphertext`（1120B）、`mlDsaSignature`（3309B）、`ed25519Signature`（64B）、规范无填充 base64url、密文长度/块对齐与 SHA-256。
 - 加密增量链：可选 `parentSha256`，`revision % 8 == 0` 必须全量，最长 7 层增量，增量密文最大 524,304 字节（512 KiB + 16）；全量检查点/改密码/删除回收旧链并保留 7 天操作回执。
-- 独立 V2 SQLite 表（默认 `data/sync-v2.db`）并绑定 `auth_mode`；打开旧 V1 数据库时仅在 `github` 模式下新增 `*_v2` 表，不迁移、不清理、不暴露 V1 表。
+- 独立 V2 SQLite 表（默认 `data/sync-v2.db`）并绑定 `auth_mode`；两种认证模式都拒绝打开 V1 数据库。仅空库允许初始化，V1 的版本号和内容保持原样。
 - 900 秒随机会话、账号隔离、严格 JSON、原子 CAS、`If-Match`、幂等回执与不可复用 ID/盐/nonce/操作 ID、HTTPS 代理、Origin 白名单、持久化滑动窗口限流与脱敏日志。
 
 ## 认证模式

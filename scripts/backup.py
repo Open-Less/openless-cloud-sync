@@ -13,7 +13,7 @@ PURGE_AFTER_SECONDS = 7 * 86400 - 3600
 
 def prune(directory: Path, now: float) -> int:
     removed = 0
-    for path in directory.glob("sync-*.sqlite3"):
+    for path in directory.glob("sync-v2-*.sqlite3"):
         if not path.is_symlink() and path.is_file() and path.stat().st_mtime <= now - PURGE_AFTER_SECONDS:
             path.unlink()
             removed += 1
@@ -51,8 +51,8 @@ def backup(source: Path, directory: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, default=Path("/var/lib/openless-cloud-sync/sync-v2.db"))
-    parser.add_argument("--directory", type=Path, default=Path("/var/backups/openless-cloud-sync"))
+    parser.add_argument("--database", type=Path, default=Path("/var/lib/openless-cloud-sync-v2/sync-v2.db"))
+    parser.add_argument("--directory", type=Path, default=Path("/var/backups/openless-cloud-sync-v2"))
     parser.add_argument("--prune-only", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)

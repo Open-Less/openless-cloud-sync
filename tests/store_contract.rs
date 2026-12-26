@@ -194,7 +194,7 @@ async fn receipt_failure_rolls_back_snapshot_chain_and_used_values() {
 }
 
 #[tokio::test]
-async fn legacy_v1_tables_remain_untouched_and_inaccessible() {
+async fn both_auth_modes_reject_legacy_databases_without_modifying_them() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("legacy.db");
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -247,11 +247,13 @@ async fn legacy_v1_tables_remain_untouched_and_inaccessible() {
     .unwrap();
     drop(db);
 
-    // Token mode must refuse to bind to a legacy V1 GitHub DB.
-    assert!(Store::open(&path, AuthMode::Token).is_err());
-
-    // GitHub mode creates independent V2 tables without reading, migrating, or deleting V1 rows.
-    let store = Store::open(&path, AuthMode::Github).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for mode in [AuthMode::Token, AuthMode::Github] {
+        assert!(Store::open(&path, mode).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    let fresh = temp.path().join("sync-v2.db");
+    let store = Store::open(&fresh, AuthMode::Github).unwrap();
     let meta = store.metadata("11".into()).await.unwrap();
     assert_eq!(meta.protocol_version, 2);
     assert_eq!(meta.state, "empty");
@@ -279,7 +281,7 @@ async fn legacy_v1_tables_remain_untouched_and_inaccessible() {
     let user_version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 1);
     let stored_snapshot: Vec<u8> = db
         .query_row("SELECT snapshot FROM vaults WHERE owner='11'", [], |r| {
             r.get(0)
@@ -321,7 +323,7 @@ async fn database_binds_auth_mode_and_migration_failure_rolls_back() {
     drop(Store::open(&tk_path, AuthMode::Token).unwrap());
     assert!(Store::open(&tk_path, AuthMode::Github).is_err());
 
-    // Pre-existing partial service_meta_v2 table causes migration rollback with user_version intact.
+    // A nonempty unversioned database does not belong to this service.
     let broken_path = temp.path().join("broken.db");
     let db = rusqlite::Connection::open(&broken_path).unwrap();
     db.execute_batch("CREATE TABLE vaults_v2(id INTEGER PRIMARY KEY);")
