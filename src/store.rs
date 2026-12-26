@@ -70,11 +70,10 @@ impl Store {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => {
-                let occupied: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema)",
-                    [],
-                    |row| row.get(0),
-                )?;
+                let occupied: bool =
+                    db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+                        row.get(0)
+                    })?;
                 if occupied {
                     return Err(ApiError::unavailable());
                 }
