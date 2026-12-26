@@ -1,6 +1,6 @@
 use openless_cloud_sync::{
-    auth::GithubVerifier,
-    config::Config,
+    auth::{GithubVerifier, IdentityVerifier, StaticTokenVerifier},
+    config::{AuthConfig, Config},
     server::{AppState, router},
     store::Store,
 };
@@ -17,21 +17,37 @@ async fn main() {
         std::process::exit(1);
     }
 }
+
 async fn run() -> Result<(), &'static str> {
     let config = Config::from_env()?;
     if let Some(parent) = config.database.parent() {
         std::fs::create_dir_all(parent).map_err(|_| "cannot create database directory")?;
     }
-    let store = Store::open(&config.database).map_err(|_| "cannot open database")?;
+    let auth_mode = config.auth_mode();
+    let store = Store::open(&config.database, auth_mode).map_err(|_| "cannot open database")?;
     store
         .maintain()
         .await
         .map_err(|_| "database maintenance failed")?;
-    let verifier = GithubVerifier::new(
-        config.github_client_id.clone(),
-        config.github_client_secret.clone(),
-    )
-    .map_err(|_| "cannot initialize GitHub verifier")?;
+    let verifier: Arc<dyn IdentityVerifier> = match &config.auth {
+        AuthConfig::Github {
+            client_id,
+            client_secret,
+            ..
+        } => Arc::new(
+            GithubVerifier::new(client_id.clone(), client_secret.clone())
+                .map_err(|_| "cannot initialize GitHub verifier")?,
+        ),
+        AuthConfig::Token {
+            token_sha256,
+            user_id,
+            login,
+        } => Arc::new(StaticTokenVerifier::new(
+            token_sha256.clone(),
+            user_id.clone(),
+            login.clone(),
+        )),
+    };
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .map_err(|_| "cannot bind listener")?;
@@ -45,10 +61,11 @@ async fn run() -> Result<(), &'static str> {
             }
         }
     });
-    let state = Arc::new(AppState::new(config, store, Arc::new(verifier)));
+    let state = Arc::new(AppState::new(config, store, verifier));
     tracing::info!(
         event = "service_started",
-        version = env!("CARGO_PKG_VERSION")
+        version = env!("CARGO_PKG_VERSION"),
+        auth_mode = auth_mode.as_str()
     );
     let result = axum::serve(
         listener,
@@ -60,6 +77,7 @@ async fn run() -> Result<(), &'static str> {
     worker.abort();
     result
 }
+
 async fn shutdown() {
     #[cfg(unix)]
     {

@@ -14,16 +14,13 @@ sync_key=$4
 sync_source=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$sync_source"
 sync_revision=${5:-$(git rev-parse HEAD)}
-sync_https_port=${6:-443}
-sync_upstream_port=${7:-8787}
+sync_https_port=${6:-9444}
+sync_upstream_port=${7:-8789}
 for sync_port in "$sync_https_port" "$sync_upstream_port"; do
     [[ "$sync_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( sync_port <= 65535 )) || { echo 'Invalid port' >&2; exit 2; }
 done
 [[ "$sync_revision" =~ ^[a-f0-9]{40}$ ]] || { echo 'Use a full published commit SHA' >&2; exit 2; }
 [[ "$sync_revision" == "$(git rev-parse HEAD)" ]] || { echo 'Check out the requested commit before deployment' >&2; exit 2; }
 [[ -z "$(git status --porcelain)" ]] || { echo 'Commit and publish source changes before deployment' >&2; exit 2; }
-cargo fmt --check
-cargo test --locked
-cargo clippy --all-targets --locked -- -D warnings
-sync_destination="/opt/openless-cloud-sync/source/$(date -u +%Y%m%dT%H%M%SZ)-${sync_revision:0:12}"
-ssh -o BatchMode=yes "$sync_host" "set -eu; install -d -m 0755 /opt/openless-cloud-sync/source; git clone --no-checkout https://github.com/Open-Less/openless-cloud-sync.git '$sync_destination'; cd '$sync_destination'; git checkout --detach '$sync_revision'; export PATH=\"\$HOME/.cargo/bin:\$PATH\"; cargo test --locked; cargo build --release --locked; bash scripts/install_server.sh '$sync_domain' '$sync_cert' '$sync_key' '$sync_https_port' '$sync_upstream_port'"
+sync_destination="/opt/openless-cloud-sync-v2/source/$(date -u +%Y%m%dT%H%M%SZ)-${sync_revision:0:12}"
+ssh -o BatchMode=yes "$sync_host" "set -eu; install -d -m 0755 /opt/openless-cloud-sync-v2/source; git clone --no-checkout https://github.com/Open-Less/openless-cloud-sync.git '$sync_destination'; cd '$sync_destination'; git checkout --detach '$sync_revision'; export PATH=\"\$HOME/.cargo/bin:\$PATH\"; cargo fmt --check; cargo test --locked; cargo clippy --all-targets --locked -- -D warnings; cargo build --release --locked; bash scripts/install_server.sh '$sync_domain' '$sync_cert' '$sync_key' '$sync_https_port' '$sync_upstream_port'"

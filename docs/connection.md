@@ -1,37 +1,34 @@
-# 客户端连接信息
+# 客户端连接信息（V2）
 
-更新：2026-09-26。**服务已上线，公网 HTTPS 与能力接口验证通过；当前仅供指定账号联调。** 服务器已从公开仓库完成构建、16 项 Rust 测试、真实 HTTPS 验证和备份测试。客户端完成后再验证真实账号登录及完整加密同步。
+内置客户端 V2 地址为 `https://apic.openless.top:9444`，使用 `/v2/*`、`protocolVersion=2` 和 `openless-hybrid-v2`。旧客户端使用的 `https://apic.openless.top:9443` 保留在 V1。两个实例的会话、存储和备份彼此独立。指定地址只说明连接配置，部署状态须以实际能力响应和版本号为准。
 
-| 项目 | 值 |
+| 项目 | V2 合同值 |
 | --- | --- |
-| HTTPS origin | `https://apic.openless.top:9443` |
-| 能力探测 | `GET https://apic.openless.top:9443/v1/capabilities` |
-| GitHub OAuth App | 现有 `OpenLess`，复用应用里的 GitHub 登录 |
-| OAuth Client ID | `Ov23liyv3nEucG7oMHNE`（公开标识，可放客户端） |
-| 协议 | `protocolVersion=1`，合同 `1.0-draft.1` |
-| 加密配置 | `argon2id-xchacha20poly1305-v1` |
+| 能力探测 | `GET {origin}/v2/capabilities` |
+| 协议版本 | `protocolVersion=2`，`payloadSchemaVersion=1` |
+| 加密配置 | `openless-hybrid-v2`，`codec=ol-json-pad64k-v2`，`aead=xchacha20poly1305-ietf` |
+| 认证模式 | `capabilities.authMode` 为 `"github"`（默认）或 `"token"`（自托管） |
+| GitHub 模式 Client ID | 现有 `OpenLess` OAuth App（Client ID `Ov23liyv3nEucG7oMHNE`，仅客户端公开标识） |
+| Token 模式 Client ID | 固定 `"self-hosted"` |
 | 同步会话有效期 | 900 秒，由原生层按需要交换 |
-| 当前测试账号 | `appergb`，GitHub numeric ID `192432815` |
-| 当前运行源码 | `40b519ae15ee5029578f377ff8baa8f25833e692`，可通过 `/revision` 核对 |
 
-客户端不能包含 OAuth Client Secret；它仅存在服务器的 root 专用环境配置中。用户的同步密码和派生密钥留在设备端，不发送到认证或同步接口。
-
-使用前可直接打开 [服务首页](https://apic.openless.top:9443) 或 [能力接口](https://apic.openless.top:9443/v1/capabilities)。当前 `restricted` 模式仅允许表中账号交换同步会话，其他测试账号需由运行方加入名单。
+客户端不能包含 OAuth Client Secret；自托管静态令牌与用户同步密码/派生密钥/签名私钥均仅保存在受控端，不写入日志或服务器数据库。
 
 ## 接入顺序
 
-1. 读取能力，核对协议、加密配置及 Client ID。
-2. 复用已有 OpenLess GitHub 令牌调用 `POST /v1/auth/github`。已有登录有效时不再次弹出 GitHub 授权。
-3. 后续调用使用返回的短期同步令牌；先 `GET /v1/me/vault` 获取当前状态与 ETag。
-4. 按 [HTTP 合同](http-api.md) 和 [加密协议](encryption-protocol.md) 创建、下载、更新或删除密文快照。完整字段与错误码以 [OpenAPI](openapi.yaml) 为准。
+1. 读取 `GET /v2/capabilities`，核对 `protocolVersion=2`、`cryptoProfile="openless-hybrid-v2"`、`authMode` 与 `githubClientId`。
+2. `authMode="github"` 时复用 OpenLess GitHub 令牌调用 `POST /v2/auth/github`；`authMode="token"` 时用预配置高熵静态 Bearer 调用 `POST /v2/auth/token`（空 body）。
+3. 后续调用使用返回的短期同步令牌；先 `GET /v2/me/vault` 获取当前状态与强 `ETag`。
+4. 按 [HTTP API](http-api.md)、[加密协议](encryption-protocol.md) 和 [OpenAPI](openapi.yaml) 读写最新快照、保留增量链或删除云端库。
 
 | 操作 | 路径 |
 | --- | --- |
-| 读取库元信息 | `GET /v1/me/vault` |
-| 按版本下载快照 | `GET /v1/me/vault/snapshot`，必须携带 `If-Match` |
-| 创建、更新或改密码 | `PUT /v1/me/vault/snapshot`，CAS 和操作 ID 按合同校验 |
-| 删除云端快照 | `DELETE /v1/me/vault`，需要用户确认、CAS 和操作 ID |
-| 核对未知写入结果 | `GET /v1/me/operations/{operationId}` |
-| 注销同步会话 | `DELETE /v1/auth/session` |
+| 读取库元信息 | `GET /v2/me/vault` |
+| 下载最新快照（全量或增量） | `GET /v2/me/vault/snapshot`（必需 `If-Match`） |
+| 回取保留链中的历史版本 | `GET /v2/me/vault/revisions/{revision}`（必需最新 `If-Match`，响应头同最新 `ETag`） |
+| 上传全量检查点或加密增量 | `PUT /v2/me/vault/snapshot`（必需 `If-Match`、`Idempotency-Key`） |
+| 删除云端快照与增量链 | `DELETE /v2/me/vault`（需要用户确认、`If-Match`、`Idempotency-Key`） |
+| 核对未知写入结果 | `GET /v2/me/operations/{operationId}` |
+| 注销同步会话 | `DELETE /v2/auth/session` |
 
-旧 `/me/sync` 明文请求不能连接此服务。客户端完成加密接入后，再按 [验收顺序](server-acceptance.md) 逐项联调；未确认同步范围前不得上传用户数据。
+所有 `/v1/*` 路径已移除并返回 `404 invalid_request`。

@@ -52,13 +52,20 @@ def main():
         config = subprocess.check_output(["python3", str(ROOT / "scripts/render_nginx.py"), "sync.localhost", str(cert), str(key),
                                           "--https-port", str(tls_port), "--upstream-port", str(api_port)], text=True)
         config = config.replace(f"listen {tls_port} ssl;", f"listen 127.0.0.1:{tls_port} ssl;").replace(f"listen [::]:{tls_port} ssl;", "")
-        config = config.replace("/var/log/nginx/openless-cloud-sync-error.log", str(directory / "error.log"))
-        config = config.replace("/opt/openless-cloud-sync/current", str(source))
+        config = config.replace("/var/log/nginx/openless-cloud-sync-v2-error.log", str(directory / "error.log"))
+        config = config.replace("/opt/openless-cloud-sync-v2/current", str(source))
+        # A shared host already has the original V1 map and zones in the same http context.
+        legacy = (
+            "map $request_id $openless_sync_request_id { default $request_id; }\n"
+            "limit_conn_zone $binary_remote_addr zone=openless_sync_per_ip:10m;\n"
+            "limit_conn_zone $server_name zone=openless_sync_total:1m;\n"
+        )
+        config = legacy + config
         config = f"daemon off; worker_processes 1; pid {directory}/nginx.pid; error_log {directory}/main-error.log;\nevents {{ worker_connections 64; }}\nhttp {{\n" + f"client_body_temp_path {directory}/body; proxy_temp_path {directory}/proxy; fastcgi_temp_path {directory}/fastcgi; uwsgi_temp_path {directory}/uwsgi; scgi_temp_path {directory}/scgi;\n" + config + "\n}\n"
         path = directory / "nginx.conf"
         path.write_text(config)
         subprocess.run(nginx_command + ["-t", "-p", str(directory) + "/", "-c", str(path)], check=True)
-        environment = {**os.environ, "SYNC_BIND": f"127.0.0.1:{api_port}", "SYNC_DATABASE": str(directory / "sync.db"),
+        environment = {**os.environ, "SYNC_BIND": f"127.0.0.1:{api_port}", "SYNC_DATABASE": str(directory / "sync-v2.db"),
                        "SYNC_GITHUB_CLIENT_ID": "synthetic_test_app", "SYNC_GITHUB_CLIENT_SECRET": "synthetic-test-only-client-secret",
                        "SYNC_ALLOW_LOCAL_HTTP": "false", "SYNC_ACCESS_MODE": "restricted", "SYNC_ALLOWED_GITHUB_IDS": "12345"}
         log = (directory / "output.log").open("wb")
@@ -68,8 +75,10 @@ def main():
         try:
             for _ in range(100):
                 try:
-                    with urllib.request.urlopen(f"https://localhost:{tls_port}/v1/capabilities", context=context, timeout=2) as response:
-                        assert json.load(response)["protocolVersion"] == 1
+                    with urllib.request.urlopen(f"https://localhost:{tls_port}/v2/capabilities", context=context, timeout=2) as response:
+                        payload = json.load(response)
+                        assert payload["protocolVersion"] == 2
+                        assert payload["authMode"] == "github"
                         assert response.headers["Strict-Transport-Security"] == "max-age=31536000"
                         assert response.headers.get_all("Cache-Control") == ["no-store"]
                     break
@@ -89,8 +98,9 @@ def main():
                 except urllib.error.HTTPError as error:
                     raise AssertionError(f"static endpoint {path}: HTTP {error.code}") from error
             for path, headers, status, code in [
-                ("/v1/me/vault", {}, 401, "unauthenticated"),
-                ("/v1/me/vault/snapshot", {"Content-Length": "25165825"}, 413, "payload_too_large"),
+                ("/v1/capabilities", {}, 404, "invalid_request"),
+                ("/v2/me/vault", {}, 401, "unauthenticated"),
+                ("/v2/me/vault/snapshot", {"Content-Length": "25165825"}, 413, "payload_too_large"),
             ]:
                 request = urllib.request.Request(f"https://localhost:{tls_port}{path}", headers=headers)
                 try:

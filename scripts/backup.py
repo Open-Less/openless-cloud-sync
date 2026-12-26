@@ -13,7 +13,7 @@ PURGE_AFTER_SECONDS = 7 * 86400 - 3600
 
 def prune(directory: Path, now: float) -> int:
     removed = 0
-    for path in directory.glob("sync-*.sqlite3"):
+    for path in directory.glob("sync-v2-*.sqlite3"):
         if not path.is_symlink() and path.is_file() and path.stat().st_mtime <= now - PURGE_AFTER_SECONDS:
             path.unlink()
             removed += 1
@@ -23,8 +23,8 @@ def prune(directory: Path, now: float) -> int:
 def backup(source: Path, directory: Path) -> Path:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    target = directory / f"sync-{stamp}.sqlite3"
-    temporary = directory / f".sync-{stamp}.tmp"
+    target = directory / f"sync-v2-{stamp}.sqlite3"
+    temporary = directory / f".sync-v2-{stamp}.tmp"
     # SQLite's backup API takes a consistent image while writes continue.
     try:
         with sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=60) as src:
@@ -33,8 +33,8 @@ def backup(source: Path, directory: Path) -> Path:
                 if dst.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                     raise RuntimeError("backup integrity check failed")
                 dst.execute("PRAGMA secure_delete=ON")
-                dst.execute("DELETE FROM sessions")
-                dst.execute("DELETE FROM rate_events")
+                dst.execute("DELETE FROM sessions_v2")
+                dst.execute("DELETE FROM rate_events_v2")
         os.chmod(temporary, 0o600)
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
@@ -51,8 +51,8 @@ def backup(source: Path, directory: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, default=Path("/var/lib/openless-cloud-sync/sync.db"))
-    parser.add_argument("--directory", type=Path, default=Path("/var/backups/openless-cloud-sync"))
+    parser.add_argument("--database", type=Path, default=Path("/var/lib/openless-cloud-sync-v2/sync-v2.db"))
+    parser.add_argument("--directory", type=Path, default=Path("/var/backups/openless-cloud-sync-v2"))
     parser.add_argument("--prune-only", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)

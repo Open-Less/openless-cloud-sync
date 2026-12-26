@@ -1,12 +1,10 @@
 # OpenLess Cloud Sync
 
-独立的加密云同步后端。客户端先用用户密码加密配置、服务 API 密钥与历史，服务器只保存密文和必要元数据。复用现有 OpenLess GitHub OAuth App 核验身份，以 numeric ID 绑定账号；服务器不接收同步密码、不派生解密密钥。
+独立的 V2 端到端加密云同步后端。客户端先用混合抗量子密码学方案加密配置、服务 API 密钥与历史，服务器只保存不透明密文信封和必要元数据，不接收同步密码、不派生解密密钥、不执行双验签或解密。
 
-**当前：服务端 `0.1.0` 已上线到 [apic.openless.top:9443](https://apic.openless.top:9443)，供指定账号联调。** 本地及 Linux/macOS/Windows 检查通过；真实账号与客户端完整加密同步验收待完成。协议版本 `1.0-draft.1`，不兼容旧 `/me/sync` 明文合同。
+**当前：本分支实现 V2 服务端合同（`protocolVersion=2`，`openless-hybrid-v2`），已移除全部 `/v1/*` 运行路径。** 历史 V1 部署尚未切换或清理；V2 客户端与跨实现加密固定向量由主仓集成。
 
-从 [文档入口](docs/index.md) 开始；[架构](docs/architecture.md)、[部署](docs/deployment.md)、[验收](docs/server-acceptance.md) 描述实现与操作。
-
-客户端服务地址、共享 OAuth Client ID 和接入顺序见 [连接信息](docs/connection.md)。
+从 [文档入口](docs/index.md) 开始；[HTTP API](docs/http-api.md)、[OpenAPI](docs/openapi.yaml)、[加密协议](docs/encryption-protocol.md)、[架构](docs/architecture.md)、[部署](docs/deployment.md)、[验收](docs/server-acceptance.md) 描述实现与操作。
 
 ## 获取与构建
 
@@ -22,15 +20,20 @@ cargo build --release --locked
 
 ## 已实现
 
-- 8 个合同接口：能力、GitHub 换令牌、注销、库元信息、下载、上传、删除、回执查询。
-- 900 秒随机会话、账号隔离、严格 JSON、固定加密参数、密文长度及哈希校验。
-- 原子 CAS、至少 7 天幂等回执、密码代次与 nonce 防重用、删除墓碑和单份在线快照。
-- HTTPS 代理、Origin 白名单、持久化限流、脱敏日志、版本化部署与 7 天备份清理。
-- 双实现加密向量、官方 Argon2id 向量、OpenAPI 校验、故障/并发/重启测试。
+- 10 个 V2 合同操作（每种认证模式启用 9 个）：能力（含 `authMode`）、GitHub 换令牌、自托管静态 Bearer 换令牌、注销、库元信息、最新快照下载、保留链历史版本下载、上传、删除、回执查询（`/v2/auth/github` 与 `/v2/auth/token` 按 `SYNC_AUTH_MODE` 互斥启用）。
+- `openless-hybrid-v2` / `ol-json-pad64k-v2` 封装校验：`kemCiphertext`（1120B）、`mlDsaSignature`（3309B）、`ed25519Signature`（64B）、规范无填充 base64url、密文长度/块对齐与 SHA-256。
+- 加密增量链：可选 `parentSha256`，`revision % 8 == 0` 必须全量，最长 7 层增量，增量密文最大 524,304 字节（512 KiB + 16）；全量检查点/改密码/删除回收旧链并保留 7 天操作回执。
+- 独立 V2 SQLite 表（默认 `data/sync-v2.db`）并绑定 `auth_mode`；两种认证模式都拒绝打开 V1 数据库。仅空库允许初始化，V1 的版本号和内容保持原样。
+- 900 秒随机会话、账号隔离、严格 JSON、原子 CAS、`If-Match`、幂等回执与不可复用 ID/盐/nonce/操作 ID、HTTPS 代理、Origin 白名单、持久化滑动窗口限流与脱敏日志。
+
+## 认证模式
+
+- 默认 `SYNC_AUTH_MODE=github`：复用 OpenLess GitHub OAuth App 核验身份，支持 `restricted` 白名单与 `public` 模式。
+- 可选 `SYNC_AUTH_MODE=token`：单账户自托管模式，仅配置 `SYNC_SELF_HOSTED_TOKEN_SHA256`（≥32 字节高熵令牌的 SHA-256 摘要，常量时间比较）、`SYNC_SELF_HOSTED_USER_ID` 与可选 `SYNC_SELF_HOSTED_LOGIN`，`capabilities.githubClientId` 返回 `"self-hosted"`。不允许混配两种模式或配置任意上游/开发身份。
 
 ## 开发与验证
 
-需要 Rust ≥ 1.88、C 编译器和 CMake。Python 验证环境建议 3.14；生产备份脚本只需系统 Python 3.9+。
+需要 Rust ≥ 1.89、C 编译器和 CMake。Python 验证环境建议 3.14；生产备份脚本只需系统 Python 3.9+。
 
 ```bash
 cargo fmt --check
@@ -40,7 +43,6 @@ cargo build --release --locked
 python3 -m venv .venv
 .venv/bin/python -m pip install --requirement scripts/requirements-test.lock
 .venv/bin/python -m pip check
-.venv/bin/python scripts/interop_vectors.py
 .venv/bin/python scripts/check_contract.py
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
 .venv/bin/python scripts/smoke_local.py
@@ -49,9 +51,7 @@ python3 -m venv .venv
 cargo audit --deny warnings
 ```
 
-生产没有开发身份后门，运行必须提供与现有 OpenLess 登录一致的 GitHub OAuth 配置。合成身份仅存在于测试中；真实进程测试只向临时数据库注入一次测试会话。默认 restricted 模式，先用指定账号逐项测试。
-
-The test dependency lock is validated on Python 3.9 and 3.14 in CI. Keep the lock file intact when reproducing the staging checks; use `python -m pip check` after installation before running the contract scripts.
+V2 跨实现加密固定向量（Argon2id、HKDF-SHA3-256、X-Wing ML-KEM-768+X25519、ML-DSA-65+Ed25519、XChaCha20-Poly1305）由主仓客户端与协议整合交付；本服务不另造算法或向量。
 
 ## 开源与许可
 

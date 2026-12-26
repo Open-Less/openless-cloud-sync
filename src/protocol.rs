@@ -1,15 +1,44 @@
 use crate::error::{ApiError, Result};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const PAYLOAD_SCHEMA_VERSION: u32 = 1;
+pub const PROFILE: &str = "openless-hybrid-v2";
+pub const AEAD: &str = "xchacha20poly1305-ietf";
+pub const CODEC: &str = "ol-json-pad64k-v2";
+
 pub const MAX_BODY: usize = 25_165_824;
-pub const MAX_CONTROL: usize = 8192;
+pub const MAX_CONTROL: usize = 8_192;
 pub const MAX_CIPHERTEXT: usize = 16_777_232;
+pub const MAX_DELTA_CIPHERTEXT: usize = 524_304;
+pub const MIN_CIPHERTEXT: usize = 65_552;
+pub const PADDING_BLOCK: usize = 65_536;
+pub const AEAD_TAG_BYTES: usize = 16;
 pub const MAX_JSON: usize = 15_728_640;
-pub const PROFILE: &str = "argon2id-xchacha20poly1305-v1";
-pub const RETENTION: i64 = 604800;
+pub const MAX_DELTA_DEPTH: u64 = 7;
+pub const CHECKPOINT_INTERVAL: u64 = 8;
+pub const RETENTION: i64 = 604_800;
+
+pub const SALT_BYTES: usize = 16;
+pub const NONCE_BYTES: usize = 24;
+pub const KEM_CIPHERTEXT_BYTES: usize = 1_120;
+pub const ML_DSA_SIGNATURE_BYTES: usize = 3_309;
+pub const ED25519_SIGNATURE_BYTES: usize = 64;
+
+const fn b64_len(bytes: usize) -> usize {
+    (bytes * 4).div_ceil(3)
+}
+
+pub const MAX_CIPHERTEXT_B64: usize = b64_len(MAX_CIPHERTEXT);
+pub const MAX_DELTA_CIPHERTEXT_B64: usize = b64_len(MAX_DELTA_CIPHERTEXT);
+pub const SALT_B64_LEN: usize = b64_len(SALT_BYTES);
+pub const NONCE_B64_LEN: usize = b64_len(NONCE_BYTES);
+pub const KEM_CIPHERTEXT_B64_LEN: usize = b64_len(KEM_CIPHERTEXT_BYTES);
+pub const ML_DSA_SIGNATURE_B64_LEN: usize = b64_len(ML_DSA_SIGNATURE_BYTES);
+pub const ED25519_SIGNATURE_B64_LEN: usize = b64_len(ED25519_SIGNATURE_BYTES);
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -40,8 +69,26 @@ pub struct Snapshot {
     pub aead: String,
     pub codec: String,
     pub nonce: String,
+    pub kem_ciphertext: String,
+    pub ml_dsa_signature: String,
+    pub ed25519_signature: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_non_null_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_sha256: Option<String>,
     pub ciphertext_sha256: String,
     pub ciphertext: String,
+}
+
+fn deserialize_optional_non_null_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -90,7 +137,7 @@ pub struct Metadata {
 impl Metadata {
     pub fn empty(owner: &str) -> Self {
         Self {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             state: "empty".into(),
             owner_github_id: owner.into(),
             revision: "0".into(),
@@ -103,8 +150,9 @@ impl Metadata {
             last_operation_id: None,
         }
     }
+
     pub fn etag(&self) -> String {
-        // Binds the account, state and immutable operation, even for empty vaults.
+        // Binds protocol version, account, state, and immutable operation, even for empty vaults.
         let bytes = serde_json::to_vec(self).expect("metadata serialization");
         format!("\"{}\"", hash(&bytes))
     }
@@ -126,6 +174,37 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub fn sha256_hex(value: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(crypto_error());
+    }
+    Ok(())
+}
+
+pub fn decode_hex_32(value: &str) -> Result<[u8; 32]> {
+    sha256_hex(value)?;
+    let mut out = [0u8; 32];
+    let (chunks, _) = value.as_bytes().as_chunks::<2>();
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        let high = hex_nibble(chunk[0])?;
+        let low = hex_nibble(chunk[1])?;
+        *slot = (high << 4) | low;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(crypto_error()),
+    }
+}
+
 pub fn revision(value: &str) -> Result<u64> {
     if value.is_empty()
         || value.len() > 20
@@ -135,6 +214,14 @@ pub fn revision(value: &str) -> Result<u64> {
         return Err(ApiError::invalid());
     }
     value.parse::<u64>().map_err(|_| ApiError::invalid())
+}
+
+pub fn positive_revision(value: &str) -> Result<u64> {
+    let parsed = revision(value)?;
+    if parsed == 0 {
+        return Err(ApiError::invalid());
+    }
+    Ok(parsed)
 }
 
 pub fn uuid(value: &str) -> Result<()> {
@@ -174,21 +261,33 @@ pub fn decode(value: &str, bytes: Option<usize>) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
+fn decode_fixed(value: &str, expected_bytes: usize, expected_b64_len: usize) -> Result<()> {
+    if value.len() != expected_b64_len {
+        return Err(crypto_error());
+    }
+    decode(value, Some(expected_bytes))?;
+    Ok(())
+}
+
 fn crypto_error() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_crypto_header")
 }
 
 impl Snapshot {
+    pub fn is_delta(&self) -> bool {
+        self.parent_sha256.is_some()
+    }
+
     pub fn validate(&self, owner: &str) -> Result<usize> {
-        if self.protocol_version != 1 || self.payload_schema_version != 1 {
+        if self.protocol_version != PROTOCOL_VERSION
+            || self.payload_schema_version != PAYLOAD_SCHEMA_VERSION
+        {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "unsupported_protocol",
             ));
         }
-        if revision(&self.owner_github_id)? == 0 {
-            return Err(ApiError::invalid());
-        }
+        positive_revision(&self.owner_github_id)?;
         if self.owner_github_id != owner {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "owner_mismatch"));
         }
@@ -203,58 +302,58 @@ impl Snapshot {
             return Err(ApiError::invalid());
         }
         if self.crypto_profile != PROFILE
-            || self.aead != "xchacha20poly1305-ietf"
-            || self.codec != "json-pad64k-v1"
+            || self.aead != AEAD
+            || self.codec != CODEC
             || self.kdf.name != "argon2id"
             || self.kdf.version != 19
-            || self.kdf.memory_kib != 65536
+            || self.kdf.memory_kib != 65_536
             || self.kdf.iterations != 3
             || self.kdf.parallelism != 4
         {
             return Err(crypto_error());
         }
-        decode(&self.kdf.salt, Some(16))?;
-        decode(&self.nonce, Some(24))?;
-        if self.ciphertext.len() > 22_369_643 {
+        decode_fixed(&self.kdf.salt, SALT_BYTES, SALT_B64_LEN)?;
+        decode_fixed(&self.nonce, NONCE_BYTES, NONCE_B64_LEN)?;
+        decode_fixed(
+            &self.kem_ciphertext,
+            KEM_CIPHERTEXT_BYTES,
+            KEM_CIPHERTEXT_B64_LEN,
+        )?;
+        decode_fixed(
+            &self.ml_dsa_signature,
+            ML_DSA_SIGNATURE_BYTES,
+            ML_DSA_SIGNATURE_B64_LEN,
+        )?;
+        decode_fixed(
+            &self.ed25519_signature,
+            ED25519_SIGNATURE_BYTES,
+            ED25519_SIGNATURE_B64_LEN,
+        )?;
+        let (max_b64_len, max_bytes) = if let Some(parent) = &self.parent_sha256 {
+            sha256_hex(parent)?;
+            if self.kind != UploadKind::Snapshot
+                || base == 0
+                || next.is_multiple_of(CHECKPOINT_INTERVAL)
+            {
+                return Err(crypto_error());
+            }
+            (MAX_DELTA_CIPHERTEXT_B64, MAX_DELTA_CIPHERTEXT)
+        } else {
+            (MAX_CIPHERTEXT_B64, MAX_CIPHERTEXT)
+        };
+        if self.ciphertext.len() > max_b64_len {
             return Err(ApiError::too_large());
         }
         let ciphertext = decode(&self.ciphertext, None)?;
-        if ciphertext.len() > MAX_CIPHERTEXT {
+        if ciphertext.len() > max_bytes {
             return Err(ApiError::too_large());
         }
-        if ciphertext.len() < 65552
-            || (ciphertext.len() - 16) % 65536 != 0
+        if ciphertext.len() < MIN_CIPHERTEXT
+            || !(ciphertext.len() - AEAD_TAG_BYTES).is_multiple_of(PADDING_BLOCK)
             || hash(&ciphertext) != self.ciphertext_sha256
         {
             return Err(crypto_error());
         }
         Ok(ciphertext.len())
-    }
-
-    /// Canonical AAD for client interoperability fixtures; the service never decrypts.
-    pub fn aad(&self) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!([
-            "openless-cloud-sync",
-            1,
-            "snapshot",
-            self.owner_github_id,
-            self.vault_id,
-            self.key_id,
-            self.base_revision,
-            self.revision,
-            self.operation_id,
-            self.kind,
-            self.payload_schema_version,
-            self.crypto_profile,
-            self.kdf.name,
-            self.kdf.version,
-            self.kdf.memory_kib,
-            self.kdf.iterations,
-            self.kdf.parallelism,
-            self.kdf.salt,
-            self.aead,
-            self.codec
-        ]))
-        .expect("AAD serialization")
     }
 }
