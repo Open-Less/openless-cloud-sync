@@ -42,6 +42,21 @@ verify_legacy() {
     [[ "$(curl --noproxy '*' -fsS --resolve "$domain:9443:127.0.0.1" "https://$domain:9443/v1/capabilities")" == fixture-v1 ]]
 }
 verify_legacy
+# A failed first activation must not leave a virtual host, unit link or running timer.
+if bash scripts/install_server.sh wrong.localhost "$dir/cert" "$dir/key"; then
+    echo "Unexpected success for a mismatched hostname on first install" >&2
+    exit 1
+fi
+[[ ! -L "/opt/$name/current" && ! -L "/etc/nginx/sites-enabled/$name" ]]
+[[ ! -e "/etc/nginx/sites-available/$name" && -s "/var/lib/$name/sync-v2.db" ]]
+for unit in "$name.service" "$name-backup.timer" "$name-prune.timer"; do
+    [[ ! -e "/etc/systemd/system/$unit" ]]
+    if systemctl is-active --quiet "$unit" || systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+        echo "Unexpected active or enabled V2 unit after rollback" >&2
+        exit 1
+    fi
+done
+verify_legacy
 bash scripts/install_server.sh "$domain" "$dir/cert" "$dir/key"
 current=$(readlink "/opt/$name/current")
 site=$(sha256sum "/etc/nginx/sites-available/$name")
