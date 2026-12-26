@@ -1,6 +1,6 @@
 # 客户端连接信息（V2）
 
-更新：2026-12-25。本分支实现 V2 协议接口（`/v2/*`，`protocolVersion=2`，`openless-hybrid-v2`）。既有公网联调地址 `https://apic.openless.top:9443` 当前仍为历史 V1 实例，**尚未切换至 V2**。
+内置客户端 V2 地址为 `https://apic.openless.top:9444`，使用 `/v2/*`、`protocolVersion=2` 和 `openless-hybrid-v2`。旧客户端使用的 `https://apic.openless.top:9443` 保留在 V1。两个实例的会话、存储和备份彼此独立。指定地址只说明连接配置，部署状态须以实际能力响应和版本号为准。
 
 | 项目 | V2 合同值 |
 | --- | --- |

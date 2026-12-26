@@ -52,8 +52,15 @@ def main():
         config = subprocess.check_output(["python3", str(ROOT / "scripts/render_nginx.py"), "sync.localhost", str(cert), str(key),
                                           "--https-port", str(tls_port), "--upstream-port", str(api_port)], text=True)
         config = config.replace(f"listen {tls_port} ssl;", f"listen 127.0.0.1:{tls_port} ssl;").replace(f"listen [::]:{tls_port} ssl;", "")
-        config = config.replace("/var/log/nginx/openless-cloud-sync-error.log", str(directory / "error.log"))
-        config = config.replace("/opt/openless-cloud-sync/current", str(source))
+        config = config.replace("/var/log/nginx/openless-cloud-sync-v2-error.log", str(directory / "error.log"))
+        config = config.replace("/opt/openless-cloud-sync-v2/current", str(source))
+        # A shared host already has the original V1 map and zones in the same http context.
+        legacy = (
+            "map $request_id $openless_sync_request_id { default $request_id; }\n"
+            "limit_conn_zone $binary_remote_addr zone=openless_sync_per_ip:10m;\n"
+            "limit_conn_zone $server_name zone=openless_sync_total:1m;\n"
+        )
+        config = legacy + config
         config = f"daemon off; worker_processes 1; pid {directory}/nginx.pid; error_log {directory}/main-error.log;\nevents {{ worker_connections 64; }}\nhttp {{\n" + f"client_body_temp_path {directory}/body; proxy_temp_path {directory}/proxy; fastcgi_temp_path {directory}/fastcgi; uwsgi_temp_path {directory}/uwsgi; scgi_temp_path {directory}/scgi;\n" + config + "\n}\n"
         path = directory / "nginx.conf"
         path.write_text(config)
