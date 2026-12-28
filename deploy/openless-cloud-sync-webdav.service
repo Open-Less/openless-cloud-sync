@@ -1,0 +1,34 @@
+[Unit]
+Description=OpenLess WebDAV and sign-in broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openless-webdav
+Group=openless-webdav
+EnvironmentFile=/etc/openless-webdav/sync.env
+EnvironmentFile=/opt/openless-webdav/release.env
+WorkingDirectory=/var/lib/openless-webdav
+StateDirectory=openless-webdav
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+ExecStart=/opt/openless-webdav/openless-cloud-sync
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=55s
+
+[Install]
+WantedBy=multi-user.target

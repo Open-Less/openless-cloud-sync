@@ -3,29 +3,35 @@ name = "openless-cloud-sync"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "OpenLess encrypted snapshot sync service"
+description = "OpenLess WebDAV store and GitHub sign-in broker"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Open-Less/openless-cloud-sync"
 publish = false
 
 [dependencies]
-axum = "0.8.9"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
+chacha20poly1305 = {version="0.11", features=["zeroize"]}
 getrandom = "0.4"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
-rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+httpdate = "1"
+percent-encoding = "2"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+roxmltree = "0.21"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_urlencoded = "0.7"
 sha2 = "0.10"
-time = { version = "0.3.55", features = ["formatting", "parsing"] }
+subtle = "2"
+time = { version = "0.3.55", features = ["parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["json"] }
-uuid = { version = "1", features = ["v4"] }
-zeroize = "1"
+zeroize = {version="1",features=["derive"]}
 
 [dev-dependencies]
-http-body-util = "0.1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
@@ -36,5 +42,5 @@ unsafe_code = "forbid"
 correctness = "deny"
 
 [profile.release]
-lto = "thin"
-strip = true
+strip = "none"
+split-debuginfo = "off"

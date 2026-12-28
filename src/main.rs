@@ -1,92 +1,78 @@
 use openless_cloud_sync::{
-    auth::{GithubVerifier, IdentityVerifier, StaticTokenVerifier},
-    config::{AuthConfig, Config},
-    server::{AppState, router},
-    store::Store,
+    auth::{AuthVerifier, Broker, Github, Official, Static},
+    config::{Config, Mode},
+    http::{Service, audit::Audit, router},
+    legal::Legal,
+    storage::Sqlite,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    process::ExitCode,
+    sync::{Arc, Mutex},
+};
+use tokio::{net::TcpListener, sync::Semaphore};
 
 #[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .json()
-        .with_max_level(tracing::Level::INFO)
-        .init();
-    if let Err(message) = run().await {
-        tracing::error!(event = "startup_or_server_failure", reason = message);
-        std::process::exit(1);
+async fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| {}));
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(()) => ExitCode::FAILURE,
     }
 }
-
-async fn run() -> Result<(), &'static str> {
-    let config = Config::from_env()?;
-    if let Some(parent) = config.database.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| "cannot create database directory")?;
+async fn run() -> Result<(), ()> {
+    tracing::subscriber::set_global_default(Audit(Mutex::new(std::io::stderr())))
+        .map_err(|_| ())?;
+    let cfg = Config::load().map_err(|_| ())?;
+    let store = Arc::new(Sqlite::open(&cfg.db, &cfg.key, cfg.quota).map_err(|_| ())?);
+    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [arg] if arg == "prune" => return store.prune().map_err(|_| ()),
+        [] => (),
+        _ => return Err(()),
     }
-    let auth_mode = config.auth_mode();
-    let store = Store::open(&config.database, auth_mode).map_err(|_| "cannot open database")?;
-    store
-        .maintain()
-        .await
-        .map_err(|_| "database maintenance failed")?;
-    let verifier: Arc<dyn IdentityVerifier> = match &config.auth {
-        AuthConfig::Github {
-            client_id,
-            client_secret,
-            ..
-        } => Arc::new(
-            GithubVerifier::new(client_id.clone(), client_secret.clone())
-                .map_err(|_| "cannot initialize GitHub verifier")?,
-        ),
-        AuthConfig::Token {
-            token_sha256,
-            user_id,
-            login,
-        } => Arc::new(StaticTokenVerifier::new(
-            token_sha256.clone(),
-            user_id.clone(),
-            login.clone(),
-        )),
-    };
-    let listener = tokio::net::TcpListener::bind(config.bind)
-        .await
-        .map_err(|_| "cannot bind listener")?;
-    let maintenance = store.clone();
-    let worker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(300));
-        loop {
-            interval.tick().await;
-            if maintenance.maintain().await.is_err() {
-                tracing::error!(event = "maintenance_failed");
-            }
+    let verifier: Arc<dyn AuthVerifier> = match cfg.mode {
+        Mode::Github { id, secret } => Arc::new(Official {
+            provider: Box::new(Github::new(id, secret).map_err(|_| ())?),
+            accounts: store.clone(),
+        }),
+        Mode::Static { tenant, token } => {
+            Arc::new(Static::new(&token, tenant, store.as_ref()).map_err(|_| ())?)
         }
+    };
+    let source = std::fs::read(cfg.source).map_err(|_| ())?;
+    if !source.starts_with(&[31, 139]) {
+        return Err(());
+    }
+    let app = router(Service {
+        broker: Broker {
+            accounts: store.clone(),
+            verifier,
+            origin: cfg.origin,
+            ttl: cfg.ttl,
+            pending: Default::default(),
+        },
+        documents: store,
+        legal: Legal {
+            revision: cfg.revision,
+            source: source.into(),
+        },
+        max_object: cfg.max_object,
+        limit: cfg.limit,
+        auth_limit: cfg.auth_limit,
+        capacity: Semaphore::new(16),
     });
-    let state = Arc::new(AppState::new(config, store, verifier));
-    tracing::info!(
-        event = "service_started",
-        version = env!("CARGO_PKG_VERSION"),
-        auth_mode = auth_mode.as_str()
-    );
-    let result = axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown())
-    .await
-    .map_err(|_| "HTTP server failed");
-    worker.abort();
-    result
+    let listener = TcpListener::bind(cfg.bind).await.map_err(|_| ())?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await
+        .map_err(|_| ())
 }
-
 async fn shutdown() {
     #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-            return;
-        }
+        tokio::select! {_=terminate.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+        return;
     }
     let _ = tokio::signal::ctrl_c().await;
 }
