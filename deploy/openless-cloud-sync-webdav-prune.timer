@@ -1,0 +1,11 @@
+[Unit]
+Description=Expire OpenLess sign-in records every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=30
+Unit=openless-cloud-sync-webdav-prune.service
+
+[Install]
+WantedBy=timers.target

@@ -2,19 +2,19 @@
 
 ## Scope
 
-This repository is an independent encrypted cloud-sync service. The requirements and public contract are the files linked from [docs/index.md](docs/index.md). The service uses Rust/Axum and SQLite; application integration belongs in `1-app/`. Passing local tests does not prove deployment, cross-platform acceptance, or an independent security review.
+This repository is an independent encrypted cloud-sync service. The requirements and public contract are the files linked from [docs/index.md](docs/index.md). The service uses Rust/Axum and SQLite; client integration belongs in the client repository. Passing local tests does not prove deployment, cross-platform acceptance, or an independent security review.
 
 ## Boundaries
 
-- The cloud service receives encrypted configuration snapshots only. Plaintext encryption passwords, derived keys, configuration, and service API keys must never enter server interfaces, logs, or operations tools.
-- GitHub is used only to establish account identity. Data isolation uses the numeric GitHub ID; never bind existing data by username.
+- DAV handles opaque files and collections. Keep client encryption and record formats outside the service. Plaintext encryption passwords, derived keys, configuration, and service API keys must never enter server interfaces, logs, or operations tools.
+- GitHub is used only to establish account identity. Use numeric GitHub IDs only in the account mapping. Isolate files by the resulting random tenant ID and never bind existing data by username.
 - Use reviewed cryptographic primitives. Do not invent algorithms, downgrade to plaintext, or promise that a system is impossible to break.
-- This service has a contract independent of the style-pack marketplace. Do not extend the legacy `/me/sync` endpoint into an API that sends plaintext API keys.
+- This service has a contract independent of the style-pack marketplace. Keep sign-in and DAV mounts independent of Marketplace sessions and routes.
 - Service code, protocols, and tests must remain open to source review. Deployment credentials, user data, and keys do not belong in source. Before a public release, document the license and third-party license boundaries.
 
 ## Documentation maintenance
 
-Behavioral requirements are defined by `requirements.md`; fields and HTTP behavior by `http-api.md` and `openapi.yaml`; encrypted byte formats by `encryption-protocol.md`; application changes by `client-integration.md`. When changing a contract, also check error codes, examples, acceptance criteria, and relative links. Deployment information belongs in `docs/deployment.md`; verification evidence belongs in `docs/server-acceptance.md`.
+Keep [the HTTP contract](docs/http-api.md), [installation guide](docs/deployment.md), tests and examples aligned. Include a matching source archive in each release.
 
 ## Development and verification
 
@@ -27,9 +27,9 @@ cargo test --locked
 cargo audit --deny warnings
 ```
 
-Use `Cargo.lock`. The complete verification commands are in the README. Application logic is in `src/`, migrations are in `migrations/`, tests are in `tests/`, and operations templates are in `deploy/`.
+Use `Cargo.lock`. The complete verification commands are in the README. Application logic is in `src/`, migrations are in `migrations/`, contract tests are in `src/contract/`, and operations templates are in `deploy/`.
 
-Changes must not widen size, identity, or HTTPS boundaries. Do not add development identity configuration or a production authentication entry point that can switch to an arbitrary upstream. Database changes require an atomic migration, failure rollback, and compatibility verification. Production databases and environment files must not enter source, packaged artifacts, or logs.
+Changes must not widen size, identity, or HTTPS boundaries. Keep static credentials behind explicit static mode and never allow the production provider to switch upstream. Database changes require an atomic migration, failure rollback, and compatibility verification. Production databases and environment files must not enter source, packaged artifacts, or logs.
 
 ## Contribution workflow
 

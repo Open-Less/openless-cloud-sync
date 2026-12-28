@@ -1,0 +1,68 @@
+# Include in the existing apic.openless.top TLS server on 443.
+# Keep the existing certificate and Marketplace location unchanged.
+# proxy_pass has no URI suffix so the service validates the original path.
+location ^~ /dav/ {
+    access_log off;
+    error_log /dev/null;
+    client_max_body_size 16m;
+    client_body_timeout 30s;
+    limit_req zone=openless_dav burst=32 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:8790;
+    proxy_http_version 1.1;
+    proxy_set_header Host apic.openless.top;
+    proxy_set_header Connection "";
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization $http_authorization;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_next_upstream off;
+    proxy_redirect off;
+    proxy_read_timeout 50s;
+    gzip off;
+}
+
+location ^~ /auth/sync/ {
+    access_log off;
+    error_log /dev/null;
+    client_max_body_size 8k;
+    client_body_timeout 30s;
+    limit_req zone=openless_login burst=32 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:8790;
+    proxy_http_version 1.1;
+    proxy_set_header Host apic.openless.top;
+    proxy_set_header Connection "";
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization $http_authorization;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_next_upstream off;
+    proxy_redirect off;
+    proxy_read_timeout 50s;
+    gzip off;
+}
+
+location ^~ /sync-meta/ {
+    access_log off;
+    error_log /dev/null;
+    client_max_body_size 1k;
+    client_body_timeout 30s;
+    limit_req zone=openless_dav burst=32 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:8790;
+    proxy_http_version 1.1;
+    proxy_set_header Host apic.openless.top;
+    proxy_set_header Connection "";
+    proxy_set_header Cookie "";
+    proxy_set_header Authorization $http_authorization;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_next_upstream off;
+    proxy_redirect off;
+    proxy_read_timeout 50s;
+    gzip off;
+}

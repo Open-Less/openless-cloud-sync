@@ -1,0 +1,28 @@
+[Unit]
+Description=Prune expired OpenLess sessions and rate counters
+After=openless-cloud-sync-webdav.service
+
+[Service]
+Type=oneshot
+User=openless-webdav
+Group=openless-webdav
+EnvironmentFile=/etc/openless-webdav/sync.env
+EnvironmentFile=/opt/openless-webdav/release.env
+WorkingDirectory=/var/lib/openless-webdav
+StateDirectory=openless-webdav
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+PrivateNetwork=yes
+ExecStart=/opt/openless-webdav/openless-cloud-sync prune
